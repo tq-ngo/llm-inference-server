@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package inference.v1;
+
+// Triton/KServe-inspired inference service.
+service InferenceService {
+  rpc ServerLive(ServerLiveRequest) returns (ServerLiveResponse);
+  rpc ModelReady(ModelReadyRequest) returns (ModelReadyResponse);
+  rpc Infer(InferRequest) returns (InferResponse);
+  rpc StreamInfer(InferRequest) returns (stream InferStreamChunk);
+}
+
+message ServerLiveRequest {}
+
+message ServerLiveResponse {
+  bool live = 1;
+}
+
+message ModelReadyRequest {
+  string model_name = 1;
+}
+
+message ModelReadyResponse {
+  bool ready = 1;
+}
+
+message InferRequest {
+  string request_id = 1;
+  string model_name = 2;
+  string prompt = 3;
+  uint32 max_tokens = 4;
+  float temperature = 5;
+}
+
+message InferResponse {
+  string request_id = 1;
+  string model_name = 2;
+  string text = 3;
+  uint32 prompt_tokens = 4;
+  uint32 completion_tokens = 5;
+  string finish_reason = 6;
+}
+
+message InferStreamChunk {
+  string request_id = 1;
+  string token_text = 2;
+  bool is_final = 3;
+  string finish_reason = 4;
+}

@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proto",
+    "crates/engine",
+    "crates/scheduler",
+    "crates/server",
+    "crates/bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Build-to-Learn LLM Inference Server"]
+
+[workspace.dependencies]
+# Internal crates
+proto = { path = "crates/proto" }
+engine = { path = "crates/engine" }
+scheduler = { path = "crates/scheduler" }
+
+# Async runtime & streaming
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tokio-stream = "0.1"
+futures = "0.3"
+
+# HTTP & gRPC
+axum = "0.8"
+tonic = "0.12"
+tonic-build = "0.12"
+prost = "0.13"
+
+# Serialization & CLI
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+metrics = "0.24"
+metrics-exporter-prometheus = "0.16"
+
+# ML / LLM inference (pure Rust via candle)
+candle-core = "0.8"
+candle-nn = "0.8"
+candle-transformers = "0.8"
+hf-hub = "0.4"
+tokenizers = "0.21"

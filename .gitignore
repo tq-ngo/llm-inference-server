@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Local model weights and Hugging Face cache
+/models
+*.safetensors
+*.gguf
+*.bin
+
+# Environment and secrets
+.env
+.env.*
+
+# macOS and editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
