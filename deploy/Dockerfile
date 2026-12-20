@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile (completed in Milestone 5)
+# Multi-stage Dockerfile
 # Build CPU image locally:
 #   docker build -f deploy/Dockerfile -t llm-inference-server:cpu .
 # Build CUDA image for AWS GPU EC2:

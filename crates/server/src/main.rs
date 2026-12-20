@@ -36,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
         grpc_addr = %args.grpc_addr,
         model_id = %args.model_id,
         device = ?device,
-        "LLM Inference Server scaffold initialized (ready for Milestone 0/1)"
+        "LLM Inference Server initialized"
     );
 
     Ok(())

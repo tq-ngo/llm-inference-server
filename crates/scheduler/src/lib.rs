@@ -47,7 +47,7 @@ pub struct ScheduledRequest {
     pub token_tx: mpsc::Sender<Result<TokenEvent, SchedulerError>>,
 }
 
-/// Minimal single-model registry (expands to multi-model load/unload in Milestone 6).
+/// Single-model registry (extensible to multi-model load/unload).
 pub struct ModelRegistry {
     backend: Arc<dyn InferenceBackend>,
 }

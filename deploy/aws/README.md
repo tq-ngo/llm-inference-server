@@ -1,4 +1,4 @@
-# AWS Deployment Plan (Milestone 5)
+# AWS Deployment Plan
 
 Target architecture for cloud deployment and GPU benchmarking:
 

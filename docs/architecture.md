@@ -13,9 +13,9 @@ Ingress Layer (crates/server)
   │
   ▼
 Scheduler (crates/scheduler)
-  ├─ M1: FIFO single-request loop
-  ├─ M3: Dynamic batching (max_batch_size + max_queue_delay_ms)
-  └─ M4: Continuous (iteration-level) batching
+  ├─ FIFO single-request mode
+  ├─ Dynamic batching (max_batch_size + max_queue_delay_ms)
+  └─ Continuous (iteration-level) batching
   │
   ▼
 ModelRegistry → InferenceBackend (crates/engine)

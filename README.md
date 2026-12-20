@@ -29,7 +29,7 @@ See [docs/architecture.md](docs/architecture.md) for the full design blueprint a
 | `crates/server` | `axum` HTTP/SSE + `tonic` gRPC servers, `/healthz`, `/readyz`, `/metrics`, graceful shutdown |
 | `crates/bench` | Companion load-generator CLI measuring TTFT, ITL, and tokens/sec |
 | `deploy/` | Multi-stage Dockerfile, Prometheus config, and AWS ECR/EC2 deployment guides |
-| `docs/` | Architecture notes, glossary, and milestone benchmark logs |
+| `docs/` | Architecture notes, glossary, and benchmark logs |
 
 ## Prerequisites (macOS Apple Silicon)
 
@@ -52,12 +52,11 @@ See [docs/architecture.md](docs/architecture.md) for the full design blueprint a
    cargo run -p server --features metal
    ```
 
-## Milestone Roadmap
+## Planned Capabilities
 
-- [ ] **M0 — Foundations:** Workspace scaffold + minimal `candle` runner for `Qwen2.5-0.5B-Instruct` on M1 (`cpu`/`metal`)
-- [ ] **M1 — Single-Request Dual-Protocol Server:** HTTP SSE + gRPC streaming wired through one shared channel + `SIGTERM` drain
-- [ ] **M2 — Observability & Load Generator:** Prometheus `/metrics` (TTFT, ITL, tok/s, queue depth) + `crates/bench` baseline
-- [ ] **M3 — Bounded Queue & Dynamic Batching:** `429`/`RESOURCE_EXHAUSTED` backpressure, disconnect cancellation, Triton-style dynamic batcher
-- [ ] **M4 — Continuous (Iteration-Level) Batching:** Upgrade scheduler so finished requests leave and new requests join every decode step
-- [ ] **M5 — AWS Cloud Deployment & GPU Scale-Up:** Multi-stage CUDA Docker image → AWS ECR → EC2 GPU benchmark (`1.5B–7B`) + teardown
-- [ ] **M6 — Multi-Model Registry:** Model repository config, dynamic load/unload API, and per-model routing
+- **Engine:** Pure Rust `candle` runner for `Qwen2.5-0.5B-Instruct` on Apple Silicon (`cpu`/`metal`) and `1.5B–7B` on NVIDIA GPUs (`cuda`)
+- **Dual-Protocol Ingress:** HTTP/SSE (`axum`) and Triton-inspired gRPC (`tonic`) feeding a shared scheduler channel, with graceful `SIGTERM` drain
+- **Observability & Benchmarking:** Structured `tracing` logs, Prometheus `/metrics` (TTFT, ITL, tokens/sec, queue depth, batch size), and `crates/bench` load generator
+- **Backpressure & Batching:** Bounded queue (`429` / `RESOURCE_EXHAUSTED`), disconnect cancellation, dynamic batching, and continuous (iteration-level) batching
+- **Cloud Deployment:** Multi-stage CUDA Docker image deployed to AWS ECR and EC2 GPU instances
+- **Multi-Model Registry:** Model repository configuration, dynamic load/unload API, and per-model routing
