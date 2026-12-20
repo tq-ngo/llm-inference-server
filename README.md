@@ -1,6 +1,6 @@
 # LLM Inference Server (Rust)
 
-A build-to-learn, NVIDIA Triton–inspired LLM inference server written in Rust.
+An LLM inference server written in Rust.
 The project focuses on the **serving, scheduling, and batching plane**—with both **HTTP/SSE** and **gRPC** ingress—backed by an inspectable, real LLM execution loop powered by [`candle`](https://github.com/huggingface/candle).
 
 ## Architecture
