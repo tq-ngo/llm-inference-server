@@ -12,7 +12,6 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-authors = ["Build-to-Learn LLM Inference Server"]
 
 [workspace.dependencies]
 # Internal crates
