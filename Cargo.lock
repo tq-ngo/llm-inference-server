@@ -845,12 +845,12 @@ dependencies = [
 name = "engine"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "candle-core",
  "candle-nn",
  "candle-transformers",
  "hf-hub",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokenizers",
  "tracing",

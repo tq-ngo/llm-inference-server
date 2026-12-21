@@ -1,3 +1,9 @@
+mod generate;
+mod qwen2;
+
+pub use generate::QWEN2_STOP_TOKEN_IDS;
+pub use qwen2::{select_dtype, Qwen2Backend};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -49,6 +55,15 @@ pub trait InferenceBackend: Send + Sync {
 
     /// Decode token IDs back into UTF-8 text.
     fn decode(&self, token_ids: &[u32]) -> Result<String, EngineError>;
+
+    /// Run prefill + decode for a single request, streaming each generated token via `on_token`.
+    /// Checks `is_cancelled()` before each step and stops immediately if true.
+    fn generate(
+        &self,
+        request: &GenerationRequest,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+        on_token: &mut dyn FnMut(TokenEvent),
+    ) -> Result<FinishReason, EngineError>;
 }
 
 /// Select the compute device based on enabled Cargo features (`cuda`, `metal`, or `cpu`).
@@ -89,6 +104,36 @@ mod tests {
         fn decode(&self, token_ids: &[u32]) -> Result<String, EngineError> {
             let bytes: Vec<u8> = token_ids.iter().map(|&id| id as u8).collect();
             String::from_utf8(bytes).map_err(|e| EngineError::Tokenization(e.to_string()))
+        }
+
+        fn generate(
+            &self,
+            request: &GenerationRequest,
+            is_cancelled: &(dyn Fn() -> bool + Sync),
+            on_token: &mut dyn FnMut(TokenEvent),
+        ) -> Result<FinishReason, EngineError> {
+            if is_cancelled() {
+                return Ok(FinishReason::Cancelled);
+            }
+            let ids = self.encode(&request.prompt)?;
+            let count = ids.len().min(request.max_tokens);
+            for (idx, &id) in ids.iter().take(count).enumerate() {
+                if is_cancelled() {
+                    return Ok(FinishReason::Cancelled);
+                }
+                let is_final = idx + 1 == count;
+                on_token(TokenEvent {
+                    token_id: id,
+                    text: self.decode(&[id])?,
+                    is_final,
+                    finish_reason: if is_final {
+                        Some(FinishReason::Length)
+                    } else {
+                        None
+                    },
+                });
+            }
+            Ok(FinishReason::Length)
         }
     }
 
