@@ -5,9 +5,6 @@ use candle_transformers::generation::LogitsProcessor;
 
 use crate::{EngineError, FinishReason, TokenEvent};
 
-/// Stop token IDs for Qwen2.5 (`<|im_end|>` and `<|endoftext|>`).
-pub const QWEN2_STOP_TOKEN_IDS: [u32; 2] = [151_645, 151_643];
-
 /// Minimal causal LM seam so the generation loop can be tested independently of real weights.
 pub(crate) trait CausalLm {
     fn clear_kv_cache(&mut self);
@@ -29,6 +26,12 @@ pub(crate) fn run_generation<M: CausalLm>(
     decode_next: &mut dyn FnMut(u32) -> Result<Option<String>, EngineError>,
     on_token: &mut dyn FnMut(TokenEvent),
 ) -> Result<FinishReason, EngineError> {
+    if !params.temperature.is_finite() {
+        return Err(EngineError::Inference(
+            "temperature must be a finite number".to_string(),
+        ));
+    }
+
     if params.prompt_tokens.is_empty() {
         return Err(EngineError::Tokenization(
             "prompt tokenized to zero tokens".to_string(),
@@ -64,6 +67,10 @@ pub(crate) fn run_generation<M: CausalLm>(
     let mut next_token = sample_next_token(&mut logits_processor, &logits)?;
 
     for step in 0..params.max_tokens {
+        if is_cancelled() {
+            return Ok(FinishReason::Cancelled);
+        }
+
         if params.stop_token_ids.contains(&next_token) {
             on_token(TokenEvent {
                 token_id: next_token,
@@ -385,5 +392,80 @@ mod tests {
         assert!(!events[0].is_final);
         assert_eq!(events[1].text, "🦀");
         assert!(events[1].is_final);
+    }
+
+    #[test]
+    fn rejects_non_finite_temperature_without_running_model() {
+        let mut lm = FakeLm::new(16, vec![4]);
+        let params = GenerateParams {
+            prompt_tokens: &[1, 2],
+            max_tokens: 5,
+            temperature: f32::NAN,
+            stop_token_ids: &[15],
+            device: &Device::Cpu,
+        };
+
+        let err = run_generation(
+            &mut lm,
+            &params,
+            &|| false,
+            &mut |id| Ok(Some(format!("t{id}"))),
+            &mut |_| {},
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, EngineError::Inference(_)));
+        assert!(lm.observed_calls.is_empty());
+    }
+
+    #[test]
+    fn does_not_emit_token_when_cancelled_during_forward() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct CancellingLm {
+            cancel_flag: Arc<AtomicBool>,
+        }
+
+        impl CausalLm for CancellingLm {
+            fn clear_kv_cache(&mut self) {}
+
+            fn forward(
+                &mut self,
+                _input_ids: &Tensor,
+                _seqlen_offset: usize,
+            ) -> Result<Tensor, EngineError> {
+                self.cancel_flag.store(true, Ordering::Relaxed);
+                let mut logits = vec![-10.0f32; 16];
+                logits[4] = 10.0;
+                Tensor::from_vec(logits, (1, 1, 16), &Device::Cpu)
+                    .map_err(|e| EngineError::Inference(e.to_string()))
+            }
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut lm = CancellingLm {
+            cancel_flag: Arc::clone(&cancelled),
+        };
+        let params = GenerateParams {
+            prompt_tokens: &[1, 2],
+            max_tokens: 5,
+            temperature: 0.0,
+            stop_token_ids: &[15],
+            device: &Device::Cpu,
+        };
+
+        let mut events = Vec::new();
+        let reason = run_generation(
+            &mut lm,
+            &params,
+            &|| cancelled.load(Ordering::Relaxed),
+            &mut |id| Ok(Some(format!("t{id}"))),
+            &mut |ev| events.push(ev),
+        )
+        .unwrap();
+
+        assert_eq!(reason, FinishReason::Cancelled);
+        assert!(events.is_empty());
     }
 }

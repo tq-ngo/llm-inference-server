@@ -10,8 +10,11 @@ use serde::Deserialize;
 use tokenizers::Tokenizer;
 use tracing::info;
 
-use crate::generate::{run_generation, CausalLm, GenerateParams, QWEN2_STOP_TOKEN_IDS};
+use crate::generate::{run_generation, CausalLm, GenerateParams};
 use crate::{EngineError, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
+
+/// Stop token IDs for Qwen2.5 (`<|im_end|>` and `<|endoftext|>`).
+pub const QWEN2_STOP_TOKEN_IDS: [u32; 2] = [151_645, 151_643];
 
 /// Select the compute dtype for a target device.
 ///
@@ -70,6 +73,32 @@ fn parse_shard_filenames(index_path: &Path) -> Result<Vec<String>, EngineError> 
     Ok(unique.into_iter().collect())
 }
 
+fn resolve_model_files(
+    fetch: impl Fn(&str) -> Result<PathBuf, EngineError>,
+) -> Result<ModelFiles, EngineError> {
+    let config = fetch("config.json")?;
+    let tokenizer = fetch("tokenizer.json")?;
+
+    let weights = match fetch("model.safetensors") {
+        Ok(path) => vec![path],
+        Err(_) => {
+            let index_path = fetch("model.safetensors.index.json")?;
+            let shard_names = parse_shard_filenames(&index_path)?;
+            let mut paths = Vec::with_capacity(shard_names.len());
+            for shard in shard_names {
+                paths.push(fetch(&shard)?);
+            }
+            paths
+        }
+    };
+
+    Ok(ModelFiles {
+        config,
+        tokenizer,
+        weights,
+    })
+}
+
 fn resolve_local_files(dir: &Path) -> Result<ModelFiles, EngineError> {
     if !dir.is_dir() {
         return Err(EngineError::ModelNotFound(format!(
@@ -78,52 +107,16 @@ fn resolve_local_files(dir: &Path) -> Result<ModelFiles, EngineError> {
         )));
     }
 
-    let config = dir.join("config.json");
-    if !config.is_file() {
-        return Err(EngineError::ModelNotFound(format!(
-            "missing config.json in {}",
-            dir.display()
-        )));
-    }
-
-    let tokenizer = dir.join("tokenizer.json");
-    if !tokenizer.is_file() {
-        return Err(EngineError::ModelNotFound(format!(
-            "missing tokenizer.json in {}",
-            dir.display()
-        )));
-    }
-
-    let single_weights = dir.join("model.safetensors");
-    let weights = if single_weights.is_file() {
-        vec![single_weights]
-    } else {
-        let index_path = dir.join("model.safetensors.index.json");
-        if !index_path.is_file() {
-            return Err(EngineError::ModelNotFound(format!(
-                "missing model.safetensors (or model.safetensors.index.json) in {}",
+    resolve_model_files(|filename| {
+        let path = dir.join(filename);
+        if path.is_file() {
+            Ok(path)
+        } else {
+            Err(EngineError::ModelNotFound(format!(
+                "missing {filename} in {}",
                 dir.display()
-            )));
+            )))
         }
-        let shard_names = parse_shard_filenames(&index_path)?;
-        let mut paths = Vec::with_capacity(shard_names.len());
-        for shard in shard_names {
-            let shard_path = dir.join(&shard);
-            if !shard_path.is_file() {
-                return Err(EngineError::ModelNotFound(format!(
-                    "missing weight shard {}",
-                    shard_path.display()
-                )));
-            }
-            paths.push(shard_path);
-        }
-        paths
-    };
-
-    Ok(ModelFiles {
-        config,
-        tokenizer,
-        weights,
     })
 }
 
@@ -134,41 +127,10 @@ fn download_hf_files(model_id: &str) -> Result<ModelFiles, EngineError> {
         .map_err(|e| EngineError::Inference(format!("failed to initialize HF Hub client: {e}")))?;
     let repo = api.model(model_id.to_string());
 
-    let config = repo.get("config.json").map_err(|e| {
-        EngineError::ModelNotFound(format!("failed to fetch config.json for {model_id}: {e}"))
-    })?;
-    let tokenizer = repo.get("tokenizer.json").map_err(|e| {
-        EngineError::ModelNotFound(format!(
-            "failed to fetch tokenizer.json for {model_id}: {e}"
-        ))
-    })?;
-
-    let weights = match repo.get("model.safetensors") {
-        Ok(path) => vec![path],
-        Err(_) => {
-            let index_path = repo.get("model.safetensors.index.json").map_err(|e| {
-                EngineError::ModelNotFound(format!(
-                    "failed to fetch model.safetensors or index for {model_id}: {e}"
-                ))
-            })?;
-            let shard_names = parse_shard_filenames(&index_path)?;
-            let mut paths = Vec::with_capacity(shard_names.len());
-            for shard in shard_names {
-                let path = repo.get(&shard).map_err(|e| {
-                    EngineError::ModelNotFound(format!(
-                        "failed to fetch shard {shard} for {model_id}: {e}"
-                    ))
-                })?;
-                paths.push(path);
-            }
-            paths
-        }
-    };
-
-    Ok(ModelFiles {
-        config,
-        tokenizer,
-        weights,
+    resolve_model_files(|filename| {
+        repo.get(filename).map_err(|e| {
+            EngineError::ModelNotFound(format!("failed to fetch {filename} for {model_id}: {e}"))
+        })
     })
 }
 
@@ -277,6 +239,10 @@ impl InferenceBackend for Qwen2Backend {
         is_cancelled: &(dyn Fn() -> bool + Sync),
         on_token: &mut dyn FnMut(TokenEvent),
     ) -> Result<FinishReason, EngineError> {
+        if is_cancelled() {
+            return Ok(FinishReason::Cancelled);
+        }
+
         let prompt_tokens = self.encode(&request.prompt)?;
         let mut model = self
             .model

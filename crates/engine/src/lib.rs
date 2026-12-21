@@ -1,8 +1,7 @@
 mod generate;
 mod qwen2;
 
-pub use generate::QWEN2_STOP_TOKEN_IDS;
-pub use qwen2::{select_dtype, Qwen2Backend};
+pub use qwen2::{select_dtype, Qwen2Backend, QWEN2_STOP_TOKEN_IDS};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
