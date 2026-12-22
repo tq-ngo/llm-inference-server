@@ -1,8 +1,6 @@
-# Multi-stage Dockerfile
-# Build CPU image locally:
+# Multi-stage CPU Dockerfile (for CUDA on GCP NVIDIA T4, use deploy/Dockerfile.cuda)
+# Build CPU image:
 #   docker build -f deploy/Dockerfile -t llm-inference-server:cpu .
-# Build CUDA image for AWS GPU EC2:
-#   docker build -f deploy/Dockerfile --build-arg FEATURES=cuda -t llm-inference-server:cuda .
 
 FROM rust:1.85-slim AS builder
 ARG FEATURES=cpu

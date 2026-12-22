@@ -18,12 +18,15 @@ pub const QWEN2_STOP_TOKEN_IDS: [u32; 2] = [151_645, 151_643];
 
 /// Select the compute dtype for a target device.
 ///
-/// CPU defaults to `F32` because `candle`'s CPU matmul rejects `BF16` (and `accelerate` rejects
-/// `F16`). Metal and CUDA use `BF16`, matching `Qwen/Qwen2.5-0.5B-Instruct`'s native precision.
+/// - CPU uses `F32` because `candle`'s CPU matmul rejects `BF16` (and `accelerate` rejects `F16`).
+/// - CUDA uses `F16` so it runs natively on Turing GPUs like NVIDIA T4 (`sm_75`, no native `BF16`)
+///   as well as newer Ampere/Ada GPUs.
+/// - Metal uses `BF16`, matching `Qwen/Qwen2.5-0.5B-Instruct`'s native checkpoint precision.
 pub fn select_dtype(device: &Device) -> DType {
     match device {
         Device::Cpu => DType::F32,
-        Device::Metal(_) | Device::Cuda(_) => DType::BF16,
+        Device::Cuda(_) => DType::F16,
+        Device::Metal(_) => DType::BF16,
     }
 }
 

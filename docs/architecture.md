@@ -20,8 +20,8 @@ Scheduler (crates/scheduler)
   ▼
 ModelRegistry → InferenceBackend (crates/engine)
   ├─ Pure Rust `candle` runner (`cpu` | `metal` | `cuda`)
-  ├─ Local starter: Qwen2.5-0.5B-Instruct (Apple M1, 8 GB RAM)
-  └─ AWS GPU scale-up: Qwen2.5-1.5B–7B
+  ├─ Starter model: Qwen2.5-0.5B-Instruct
+  └─ GCP NVIDIA T4 (16 GB VRAM, F16): Qwen2.5-0.5B–7B
 ```
 
 ## 2. Core LLM Serving Glossary (Quick Reference)

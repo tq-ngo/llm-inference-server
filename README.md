@@ -14,7 +14,7 @@ gRPC    (tonic :8081) ──┘                          │
                                                    │
                                                    ▼
                                       candle Engine (cpu | metal | cuda)
-                                      Qwen2.5-0.5B (M1) → 1.5B–7B (AWS GPU)
+                                      Qwen2.5-0.5B–7B on GCP NVIDIA T4 (CUDA)
 ```
 
 See [docs/architecture.md](docs/architecture.md) for the full design blueprint and LLM serving glossary.
@@ -28,7 +28,7 @@ See [docs/architecture.md](docs/architecture.md) for the full design blueprint a
 | `crates/scheduler` | Bounded queue, backpressure, cancellation, dynamic & continuous batching, `ModelRegistry` |
 | `crates/server` | `axum` HTTP/SSE + `tonic` gRPC servers, `/healthz`, `/readyz`, `/metrics`, graceful shutdown |
 | `crates/bench` | Companion load-generator CLI measuring TTFT, ITL, and tokens/sec |
-| `deploy/` | Multi-stage Dockerfile, Prometheus config, and AWS ECR/EC2 deployment guides |
+| `deploy/` | Multi-stage CPU & CUDA Dockerfiles, Prometheus config, and GCP T4 deployment guide |
 | `docs/` | Architecture notes, glossary, and benchmark logs |
 
 ## Prerequisites (macOS Apple Silicon)
@@ -54,9 +54,9 @@ See [docs/architecture.md](docs/architecture.md) for the full design blueprint a
 
 ## Planned Capabilities
 
-- **Engine:** Pure Rust `candle` runner for `Qwen2.5-0.5B-Instruct` on Apple Silicon (`cpu`/`metal`) and `1.5B–7B` on NVIDIA GPUs (`cuda`)
+- **Engine:** Pure Rust `candle` runner for `Qwen2.5-0.5B-Instruct` through `7B` on GCP NVIDIA T4 (`cuda`, `F16`) with `cpu` and `metal` fallbacks
 - **Dual-Protocol Ingress:** HTTP/SSE (`axum`) and Triton-inspired gRPC (`tonic`) feeding a shared scheduler channel, with graceful `SIGTERM` drain
 - **Observability & Benchmarking:** Structured `tracing` logs, Prometheus `/metrics` (TTFT, ITL, tokens/sec, queue depth, batch size), and `crates/bench` load generator
 - **Backpressure & Batching:** Bounded queue (`429` / `RESOURCE_EXHAUSTED`), disconnect cancellation, dynamic batching, and continuous (iteration-level) batching
-- **Cloud Deployment:** Multi-stage CUDA Docker image deployed to AWS ECR and EC2 GPU instances
+- **Cloud Deployment:** Multi-stage CUDA Docker image deployed to GCP Artifact Registry and Compute Engine `n1-standard-4` + NVIDIA T4
 - **Multi-Model Registry:** Model repository configuration, dynamic load/unload API, and per-model routing
