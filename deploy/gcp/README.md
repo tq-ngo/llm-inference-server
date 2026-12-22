@@ -6,6 +6,12 @@ Target architecture for cloud development, GPU benchmarking, and deployment on *
 - **Container Registry:** GCP **Artifact Registry** (Docker format).
 - **Precision & Models:** `DType::F16` on CUDA (`sm_75` Turing Tensor Cores)—fits `Qwen/Qwen2.5-0.5B-Instruct` (~1 GB), `1.5B` (~3 GB), up to `7B` (~14 GB) inside 16 GB VRAM.
 
+> **First time on GCP?** Run the interactive setup wizard to walk through all steps below (billing, budget alert, T4 GPU quota, Artifact Registry, VM creation, and firewall rules) and save your config to `.env.gcp`:
+>
+> ```bash
+> ./deploy/gcp/setup-wizard.sh
+> ```
+
 ---
 
 ## 1. One-Time GCP Account & Cost Guardrails
