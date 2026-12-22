@@ -1,9 +1,13 @@
+mod worker;
+
 use std::sync::Arc;
 
 use engine::{EngineError, GenerationRequest, InferenceBackend, TokenEvent};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+pub use worker::SchedulerWorker;
 
 #[derive(Debug, Clone)]
 pub struct SchedulerConfig {
@@ -55,6 +59,10 @@ pub struct ModelRegistry {
 impl ModelRegistry {
     pub fn new(backend: Arc<dyn InferenceBackend>) -> Self {
         Self { backend }
+    }
+
+    pub fn model_name(&self) -> &str {
+        self.backend.model_name()
     }
 
     pub fn is_ready(&self, model_name: &str) -> bool {
