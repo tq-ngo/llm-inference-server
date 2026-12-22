@@ -224,7 +224,7 @@ if ! command -v gcloud >/dev/null 2>&1; then
 fi
 
 if command -v gcloud >/dev/null 2>&1; then
-  note "Found gcloud: $(gcloud --version 2>/dev/null | head -n1)"
+  note "Found gcloud: $(gcloud --version 2>/dev/null | head -n1 || true)"
   active_account=$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -n1 || true)
   if [[ -n "$active_account" ]]; then
     say "Signed in as: ${active_account}"

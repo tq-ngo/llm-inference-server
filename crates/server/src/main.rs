@@ -4,14 +4,12 @@ use std::sync::Arc;
 use anyhow::Context;
 use clap::Parser;
 use engine::{InferenceBackend, Qwen2Backend};
-use scheduler::{ModelRegistry, ScheduledRequest, SchedulerConfig, SchedulerError, SchedulerHandle};
+use scheduler::{ModelRegistry, SchedulerConfig, SchedulerHandle, SchedulerWorker};
 use server::grpc::InferenceGrpcService;
 use server::{http, AppState};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -71,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     let (scheduler, rx) = SchedulerHandle::new(&scheduler_config);
-    let worker_handle = spawn_worker(rx, Arc::clone(&registry));
+    let worker_handle = SchedulerWorker::spawn(rx, Arc::clone(&registry));
 
     let state = AppState::new(scheduler, registry, default_model);
     let http_router = http::router(state.clone());
@@ -132,53 +130,6 @@ async fn main() -> anyhow::Result<()> {
     serve_result?;
     info!("LLM Inference Server stopped cleanly");
     Ok(())
-}
-
-/// Placeholder worker consuming the scheduler queue until wired to `SchedulerWorker::spawn`.
-fn spawn_worker(
-    mut rx: mpsc::Receiver<ScheduledRequest>,
-    registry: Arc<ModelRegistry>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        while let Some(scheduled) = rx.recv().await {
-            if scheduled.cancel.is_cancelled() {
-                let _ = scheduled.token_tx.send(Err(SchedulerError::Cancelled)).await;
-                continue;
-            }
-
-            let backend = match registry.get(&scheduled.request.model_name) {
-                Ok(b) => b,
-                Err(err) => {
-                    let _ = scheduled
-                        .token_tx
-                        .send(Err(SchedulerError::Engine(err)))
-                        .await;
-                    continue;
-                }
-            };
-
-            let req = scheduled.request;
-            let cancel = scheduled.cancel;
-            let token_tx = scheduled.token_tx;
-
-            let res = tokio::task::spawn_blocking(move || {
-                let is_cancelled = || cancel.is_cancelled();
-                let mut on_token = |event| {
-                    if token_tx.blocking_send(Ok(event)).is_err() {
-                        cancel.cancel();
-                    }
-                };
-                if let Err(err) = backend.generate(&req, &is_cancelled, &mut on_token) {
-                    let _ = token_tx.blocking_send(Err(SchedulerError::Engine(err)));
-                }
-            })
-            .await;
-
-            if let Err(err) = res {
-                warn!(error = %err, "inference task panicked");
-            }
-        }
-    })
 }
 
 async fn shutdown_signal() {
