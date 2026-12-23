@@ -355,7 +355,7 @@ if command -v gcloud >/dev/null 2>&1; then
       --machine-type=n1-standard-4 \
       --accelerator=type=nvidia-tesla-t4,count=1 \
       --maintenance-policy=TERMINATE \
-      --image-family=common-cu124-ubuntu-2204-py310 \
+      --image-family=common-cu129-ubuntu-2204-nvidia-580 \
       --image-project=deeplearning-platform-release \
       --boot-disk-size=100GB \
       --boot-disk-type=pd-balanced \
