@@ -1,6 +1,7 @@
 use std::pin::Pin;
+use std::sync::Arc;
 
-use engine::{EngineError, FinishReason, GenerationRequest};
+use engine::{EngineError, GenerationRequest, InferenceBackend, TokenEvent};
 use futures::{Stream, StreamExt};
 use proto::inference::v1::inference_service_server::{InferenceService, InferenceServiceServer};
 use proto::inference::v1::{
@@ -8,13 +9,25 @@ use proto::inference::v1::{
     ServerLiveRequest, ServerLiveResponse,
 };
 use scheduler::SchedulerError;
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::{finish_reason_as_str, AppState, CancelOnDrop, CancelOnDropStream, DEFAULT_MAX_TOKENS};
+use crate::{
+    collect_tokens, finish_reason_as_str, AppState, CancelOnDropStream, DEFAULT_MAX_TOKENS,
+};
+
+struct SubmittedInfer {
+    request_id: String,
+    model_name: String,
+    prompt: String,
+    backend: Arc<dyn InferenceBackend>,
+    cancel: CancellationToken,
+    token_rx: mpsc::Receiver<Result<TokenEvent, SchedulerError>>,
+}
 
 /// Tonic gRPC implementation of `inference.v1.InferenceService`.
 #[derive(Clone)]
@@ -29,6 +42,55 @@ impl InferenceGrpcService {
 
     pub fn into_server(self) -> InferenceServiceServer<Self> {
         InferenceServiceServer::new(self)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn prepare_and_submit(&self, req: InferRequest) -> Result<SubmittedInfer, Status> {
+        let request_id = if req.request_id.is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            req.request_id
+        };
+        let model_name = if req.model_name.is_empty() {
+            self.state.default_model.clone()
+        } else {
+            req.model_name
+        };
+        let max_tokens = if req.max_tokens == 0 {
+            DEFAULT_MAX_TOKENS
+        } else {
+            req.max_tokens as usize
+        };
+
+        let backend = self
+            .state
+            .registry
+            .get(&model_name)
+            .map_err(|err| map_grpc_error(SchedulerError::Engine(err)))?;
+
+        let cancel = CancellationToken::new();
+        let gen_req = GenerationRequest {
+            request_id: request_id.clone(),
+            model_name: model_name.clone(),
+            prompt: req.prompt.clone(),
+            max_tokens,
+            temperature: req.temperature,
+        };
+
+        let token_rx = self
+            .state
+            .scheduler
+            .submit(gen_req, cancel.clone())
+            .map_err(map_grpc_error)?;
+
+        Ok(SubmittedInfer {
+            request_id,
+            model_name,
+            prompt: req.prompt,
+            backend,
+            cancel,
+            token_rx,
+        })
     }
 }
 
@@ -54,79 +116,31 @@ impl InferenceService for InferenceGrpcService {
         &self,
         request: Request<InferRequest>,
     ) -> Result<Response<InferResponse>, Status> {
-        let req = request.into_inner();
-        let request_id = if req.request_id.is_empty() {
-            Uuid::new_v4().to_string()
-        } else {
-            req.request_id
-        };
-        let model_name = if req.model_name.is_empty() {
-            self.state.default_model.clone()
-        } else {
-            req.model_name
-        };
-        let max_tokens = if req.max_tokens == 0 {
-            DEFAULT_MAX_TOKENS
-        } else {
-            req.max_tokens as usize
-        };
+        let submitted = self.prepare_and_submit(request.into_inner())?;
+        let span = tracing::info_span!(
+            "grpc_infer",
+            request_id = %submitted.request_id,
+            model_name = %submitted.model_name
+        );
 
-        let span = tracing::info_span!("grpc_infer", %request_id, %model_name);
         async move {
-            let backend = self
-                .state
-                .registry
-                .get(&model_name)
-                .map_err(|err| map_grpc_error(SchedulerError::Engine(err)))?;
-            let prompt_tokens = backend
-                .encode(&req.prompt)
+            let prompt_tokens = submitted
+                .backend
+                .encode(&submitted.prompt)
                 .map(|ids| ids.len() as u32)
                 .unwrap_or(0);
 
-            let cancel = CancellationToken::new();
-            let gen_req = GenerationRequest {
-                request_id: request_id.clone(),
-                model_name: model_name.clone(),
-                prompt: req.prompt,
-                max_tokens,
-                temperature: req.temperature,
-            };
-
-            let mut token_rx = self
-                .state
-                .scheduler
-                .submit(gen_req, cancel.clone())
+            let collected = collect_tokens(submitted.token_rx, submitted.cancel)
+                .await
                 .map_err(map_grpc_error)?;
 
-            let mut guard = CancelOnDrop::new(cancel);
-            let mut text = String::new();
-            let mut completion_tokens = 0u32;
-            let mut finish_reason = FinishReason::Stop;
-
-            while let Some(item) = token_rx.recv().await {
-                match item {
-                    Ok(token) => {
-                        text.push_str(&token.text);
-                        completion_tokens = completion_tokens.saturating_add(1);
-                        if let Some(reason) = token.finish_reason {
-                            finish_reason = reason;
-                        }
-                    }
-                    Err(err) => {
-                        guard.disarm();
-                        return Err(map_grpc_error(err));
-                    }
-                }
-            }
-
-            guard.disarm();
             Ok(Response::new(InferResponse {
-                request_id,
-                model_name,
-                text,
+                request_id: submitted.request_id,
+                model_name: submitted.model_name,
+                text: collected.text,
                 prompt_tokens,
-                completion_tokens,
-                finish_reason: finish_reason_as_str(finish_reason).to_string(),
+                completion_tokens: u32::try_from(collected.completion_tokens).unwrap_or(u32::MAX),
+                finish_reason: finish_reason_as_str(collected.finish_reason).to_string(),
             }))
         }
         .instrument(span)
@@ -141,47 +155,17 @@ impl InferenceService for InferenceGrpcService {
         &self,
         request: Request<InferRequest>,
     ) -> Result<Response<Self::StreamInferStream>, Status> {
-        let req = request.into_inner();
-        let request_id = if req.request_id.is_empty() {
-            Uuid::new_v4().to_string()
-        } else {
-            req.request_id
-        };
-        let model_name = if req.model_name.is_empty() {
-            self.state.default_model.clone()
-        } else {
-            req.model_name
-        };
-        let max_tokens = if req.max_tokens == 0 {
-            DEFAULT_MAX_TOKENS
-        } else {
-            req.max_tokens as usize
-        };
+        let submitted = self.prepare_and_submit(request.into_inner())?;
+        let span = tracing::info_span!(
+            "grpc_stream_infer",
+            request_id = %submitted.request_id,
+            model_name = %submitted.model_name
+        );
+        let stream_span = span.clone();
 
-        let span = tracing::info_span!("grpc_stream_infer", %request_id, %model_name);
         async move {
-            self.state
-                .registry
-                .get(&model_name)
-                .map_err(|err| map_grpc_error(SchedulerError::Engine(err)))?;
-
-            let cancel = CancellationToken::new();
-            let gen_req = GenerationRequest {
-                request_id: request_id.clone(),
-                model_name,
-                prompt: req.prompt,
-                max_tokens,
-                temperature: req.temperature,
-            };
-
-            let token_rx = self
-                .state
-                .scheduler
-                .submit(gen_req, cancel.clone())
-                .map_err(map_grpc_error)?;
-
-            let req_id = request_id.clone();
-            let chunk_stream = ReceiverStream::new(token_rx).map(move |item| match item {
+            let req_id = submitted.request_id;
+            let chunk_stream = ReceiverStream::new(submitted.token_rx).map(move |item| match item {
                 Ok(token) => Ok(InferStreamChunk {
                     request_id: req_id.clone(),
                     token_text: token.text,
@@ -194,7 +178,7 @@ impl InferenceService for InferenceGrpcService {
                 Err(err) => Err(map_grpc_error(err)),
             });
 
-            let guarded = CancelOnDropStream::new(chunk_stream, cancel);
+            let guarded = CancelOnDropStream::new(chunk_stream, submitted.cancel, stream_span);
             Ok(Response::new(Box::pin(guarded) as Self::StreamInferStream))
         }
         .instrument(span)
@@ -216,48 +200,13 @@ fn map_grpc_error(err: SchedulerError) -> Status {
 mod tests {
     use std::sync::Arc;
 
-    use engine::{EngineError, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
+    use engine::{FinishReason, GenerationRequest, TokenEvent};
     use futures::StreamExt;
     use scheduler::{ModelRegistry, SchedulerConfig, SchedulerHandle};
     use tonic::Code;
 
     use super::*;
-
-    struct DummyBackend {
-        name: String,
-    }
-
-    impl DummyBackend {
-        fn new(name: &str) -> Self {
-            Self {
-                name: name.to_string(),
-            }
-        }
-    }
-
-    impl InferenceBackend for DummyBackend {
-        fn model_name(&self) -> &str {
-            &self.name
-        }
-
-        fn encode(&self, prompt: &str) -> Result<Vec<u32>, EngineError> {
-            Ok(prompt.bytes().map(u32::from).collect())
-        }
-
-        fn decode(&self, token_ids: &[u32]) -> Result<String, EngineError> {
-            let bytes: Vec<u8> = token_ids.iter().map(|&id| id as u8).collect();
-            String::from_utf8(bytes).map_err(|e| EngineError::Tokenization(e.to_string()))
-        }
-
-        fn generate(
-            &self,
-            _request: &GenerationRequest,
-            _is_cancelled: &(dyn Fn() -> bool + Sync),
-            _on_token: &mut dyn FnMut(TokenEvent),
-        ) -> Result<FinishReason, EngineError> {
-            Ok(FinishReason::Stop)
-        }
-    }
+    use crate::test_support::DummyBackend;
 
     fn test_service(
         model_name: &str,

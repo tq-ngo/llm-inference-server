@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::{AppState, CancelOnDrop, CancelOnDropStream, DEFAULT_MAX_TOKENS};
+use crate::{collect_tokens, AppState, CancelOnDropStream, DEFAULT_MAX_TOKENS};
 
 #[derive(Debug, Deserialize)]
 pub struct CompletionRequest {
@@ -101,6 +101,7 @@ async fn completions(
     let stream = req.stream.unwrap_or(false);
 
     let span = tracing::info_span!("http_completion", %request_id, %model);
+    let stream_span = span.clone();
     async move {
         if let Err(err) = state.registry.get(&model) {
             return map_scheduler_error(SchedulerError::Engine(err));
@@ -115,7 +116,7 @@ async fn completions(
             temperature,
         };
 
-        let mut token_rx = match state.scheduler.submit(gen_req, cancel.clone()) {
+        let token_rx = match state.scheduler.submit(gen_req, cancel.clone()) {
             Ok(rx) => rx,
             Err(err) => return map_scheduler_error(err),
         };
@@ -148,42 +149,25 @@ async fn completions(
                 Ok::<Event, Infallible>(event)
             });
 
-            let guarded = CancelOnDropStream::new(event_stream, cancel);
+            let guarded = CancelOnDropStream::new(event_stream, cancel, stream_span);
             return Sse::new(guarded)
                 .keep_alive(KeepAlive::default())
                 .into_response();
         }
 
-        let mut guard = CancelOnDrop::new(cancel);
-        let mut text = String::new();
-        let mut completion_tokens = 0usize;
-        let mut finish_reason = FinishReason::Stop;
+        let collected = match collect_tokens(token_rx, cancel).await {
+            Ok(collected) => collected,
+            Err(err) => return map_scheduler_error(err),
+        };
 
-        while let Some(item) = token_rx.recv().await {
-            match item {
-                Ok(token) => {
-                    text.push_str(&token.text);
-                    completion_tokens += 1;
-                    if let Some(reason) = token.finish_reason {
-                        finish_reason = reason;
-                    }
-                }
-                Err(err) => {
-                    guard.disarm();
-                    return map_scheduler_error(err);
-                }
-            }
-        }
-
-        guard.disarm();
         (
             StatusCode::OK,
             Json(CompletionResponse {
                 request_id,
                 model,
-                text,
-                completion_tokens,
-                finish_reason,
+                text: collected.text,
+                completion_tokens: collected.completion_tokens,
+                finish_reason: collected.finish_reason,
             }),
         )
             .into_response()
@@ -215,48 +199,13 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use engine::{EngineError, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
+    use engine::{FinishReason, GenerationRequest, TokenEvent};
     use http_body_util::BodyExt;
     use scheduler::{ModelRegistry, SchedulerConfig, SchedulerHandle};
     use tower::ServiceExt;
 
     use super::*;
-
-    struct DummyBackend {
-        name: String,
-    }
-
-    impl DummyBackend {
-        fn new(name: &str) -> Self {
-            Self {
-                name: name.to_string(),
-            }
-        }
-    }
-
-    impl InferenceBackend for DummyBackend {
-        fn model_name(&self) -> &str {
-            &self.name
-        }
-
-        fn encode(&self, prompt: &str) -> Result<Vec<u32>, EngineError> {
-            Ok(prompt.bytes().map(u32::from).collect())
-        }
-
-        fn decode(&self, token_ids: &[u32]) -> Result<String, EngineError> {
-            let bytes: Vec<u8> = token_ids.iter().map(|&id| id as u8).collect();
-            String::from_utf8(bytes).map_err(|e| EngineError::Tokenization(e.to_string()))
-        }
-
-        fn generate(
-            &self,
-            _request: &GenerationRequest,
-            _is_cancelled: &(dyn Fn() -> bool + Sync),
-            _on_token: &mut dyn FnMut(TokenEvent),
-        ) -> Result<FinishReason, EngineError> {
-            Ok(FinishReason::Stop)
-        }
-    }
+    use crate::test_support::DummyBackend;
 
     fn test_state(
         backend_model: &str,
@@ -341,6 +290,17 @@ mod tests {
                 .send(Ok(TokenEvent {
                     token_id: 2,
                     text: " world".into(),
+                    is_final: false,
+                    finish_reason: None,
+                }))
+                .await
+                .unwrap();
+            // Zero-text EOS stop sentinel must not inflate completion_tokens.
+            scheduled
+                .token_tx
+                .send(Ok(TokenEvent {
+                    token_id: 151_645,
+                    text: String::new(),
                     is_final: true,
                     finish_reason: Some(FinishReason::Stop),
                 }))

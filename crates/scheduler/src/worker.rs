@@ -55,6 +55,7 @@ impl SchedulerWorker {
         };
 
         let request_id = request.request_id.clone();
+        let err_tx = token_tx.clone();
         let join_result = tokio::task::spawn_blocking(move || {
             let is_cancelled = || {
                 if token_tx.is_closed() {
@@ -83,6 +84,11 @@ impl SchedulerWorker {
                 error = %join_err,
                 "inference blocking task failed"
             );
+            let _ = err_tx
+                .send(Err(SchedulerError::Engine(engine::EngineError::Inference(
+                    format!("inference worker panicked: {join_err}"),
+                ))))
+                .await;
         }
     }
 }
@@ -429,6 +435,58 @@ mod tests {
         assert_eq!(r2_t2.text, "b");
         assert!(rx2.recv().await.is_none());
 
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocking_task_panic_forwards_error_to_client() {
+        struct PanicBackend;
+
+        impl InferenceBackend for PanicBackend {
+            fn model_name(&self) -> &str {
+                "panic-model"
+            }
+
+            fn encode(&self, _prompt: &str) -> Result<Vec<u32>, EngineError> {
+                Ok(vec![1])
+            }
+
+            fn decode(&self, _token_ids: &[u32]) -> Result<String, EngineError> {
+                Ok(String::new())
+            }
+
+            fn generate(
+                &self,
+                _request: &GenerationRequest,
+                _is_cancelled: &(dyn Fn() -> bool + Sync),
+                _on_token: &mut dyn FnMut(TokenEvent),
+            ) -> Result<FinishReason, EngineError> {
+                panic!("simulated backend panic");
+            }
+        }
+
+        let registry = Arc::new(ModelRegistry::new(Arc::new(PanicBackend)));
+        let (handle, rx) = SchedulerHandle::new(&SchedulerConfig::default());
+        let worker = SchedulerWorker::spawn(rx, registry);
+
+        let mut token_rx = handle
+            .submit(
+                make_request("req-panic", "panic-model", 4),
+                CancellationToken::new(),
+            )
+            .unwrap();
+
+        let err = token_rx
+            .recv()
+            .await
+            .expect("expected panic error item")
+            .expect_err("expected SchedulerError::Engine");
+        assert!(matches!(
+            err,
+            SchedulerError::Engine(EngineError::Inference(ref msg)) if msg.contains("panicked")
+        ));
+
+        drop(handle);
         worker.await.unwrap();
     }
 }

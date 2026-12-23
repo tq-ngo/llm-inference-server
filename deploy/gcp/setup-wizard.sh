@@ -319,22 +319,22 @@ say "Artifact Registry stores the CUDA Docker image you build and run on your T4
 ask GCP_ARTIFACT_REPO "Artifact Registry Docker repo name [default: llm-inference]:"
 GCP_ARTIFACT_REPO="${GCP_ARTIFACT_REPO:-llm-inference}"
 write_env GCP_ARTIFACT_REPO "$GCP_ARTIFACT_REPO"
+repo_created=false
 if command -v gcloud >/dev/null 2>&1; then
   if confirm "Create Docker repository '${GCP_ARTIFACT_REPO}' in ${GCP_REGION} now?"; then
     if gcloud artifacts repositories create "$GCP_ARTIFACT_REPO" \
       --project="$GCP_PROJECT_ID" \
       --repository-format=docker \
       --location="$GCP_REGION"; then
+      repo_created=true
       note "Created Artifact Registry repo '${GCP_ARTIFACT_REPO}' in ${GCP_REGION}."
       gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet || true
     else
       warn "Repository creation returned an error (it may already exist or API may still be enabling)."
-      SKIPPED+=("Artifact Registry repo: gcloud artifacts repositories create $GCP_ARTIFACT_REPO --repository-format=docker --location=$GCP_REGION --project=$GCP_PROJECT_ID")
     fi
-  else
-    SKIPPED+=("Artifact Registry repo: gcloud artifacts repositories create $GCP_ARTIFACT_REPO --repository-format=docker --location=$GCP_REGION --project=$GCP_PROJECT_ID")
   fi
-else
+fi
+if [[ "$repo_created" != true ]]; then
   SKIPPED+=("Artifact Registry repo: gcloud artifacts repositories create $GCP_ARTIFACT_REPO --repository-format=docker --location=$GCP_REGION --project=$GCP_PROJECT_ID")
 fi
 
@@ -374,7 +374,7 @@ if command -v gcloud >/dev/null 2>&1; then
   say "Next, create a least-privilege firewall rule allowing ports 8080 (HTTP) & 8081 (gRPC)"
   say "only from your current public IP address."
   if confirm "Create IP-restricted firewall rule 'allow-llm-server-from-my-ip' now?"; then
-    my_ip=$(curl -fsS https://ifconfig.me 2>/dev/null || true)
+    my_ip=$(curl -4 -fsS https://ifconfig.me 2>/dev/null || true)
     if [[ -n "$my_ip" ]]; then
       note "Detected public IP: ${my_ip}"
     else

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
-use engine::{InferenceBackend, Qwen2Backend};
+use engine::Qwen2Backend;
 use scheduler::{ModelRegistry, SchedulerConfig, SchedulerHandle, SchedulerWorker};
 use server::grpc::InferenceGrpcService;
 use server::{http, AppState};
@@ -61,8 +61,8 @@ async fn main() -> anyhow::Result<()> {
         .context("model loader task panicked")?
         .context("failed to load Qwen2 backend")?;
 
-    let default_model = backend.model_name().to_string();
     let registry = Arc::new(ModelRegistry::new(Arc::new(backend)));
+    let default_model = registry.model_name().to_string();
 
     let scheduler_config = SchedulerConfig {
         max_queue_size: args.max_queue_size,
