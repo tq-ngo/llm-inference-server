@@ -46,16 +46,31 @@ impl AppState {
     }
 }
 
+use crate::metrics::{record_request_outcome, Outcome, Protocol, StreamOutcomeTracker};
+
 /// Drop guard that cancels a request's [`CancellationToken`] unless explicitly disarmed
-/// upon normal completion.
+/// upon normal completion, optionally recording a `cancelled` outcome metric.
 pub struct CancelOnDrop {
     token: CancellationToken,
     armed: bool,
+    cancel_metric_protocol: Option<Protocol>,
 }
 
 impl CancelOnDrop {
     pub fn new(token: CancellationToken) -> Self {
-        Self { token, armed: true }
+        Self {
+            token,
+            armed: true,
+            cancel_metric_protocol: None,
+        }
+    }
+
+    pub(crate) fn with_cancel_metric(token: CancellationToken, protocol: Protocol) -> Self {
+        Self {
+            token,
+            armed: true,
+            cancel_metric_protocol: Some(protocol),
+        }
     }
 
     pub fn disarm(&mut self) {
@@ -67,37 +82,35 @@ impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if self.armed {
             self.token.cancel();
+            if let Some(protocol) = self.cancel_metric_protocol {
+                record_request_outcome(protocol, Outcome::Cancelled);
+            }
         }
     }
 }
 
 /// Stream wrapper that keeps polls and disconnects inside the request's tracing [`Span`],
 /// cancels the associated [`CancellationToken`] if dropped before natural completion, and
-/// records the final streaming outcome metric once.
+/// delegates final outcome accounting to [`StreamOutcomeTracker`].
 pub struct CancelOnDropStream<S> {
     inner: S,
     guard: CancelOnDrop,
     span: Span,
-    protocol: &'static str,
-    outcome_recorded: bool,
-    saw_error: Arc<std::sync::atomic::AtomicBool>,
+    outcome: StreamOutcomeTracker,
 }
 
 impl<S> CancelOnDropStream<S> {
-    pub fn new(
+    pub(crate) fn new(
         inner: S,
         token: CancellationToken,
         span: Span,
-        protocol: &'static str,
-        saw_error: Arc<std::sync::atomic::AtomicBool>,
+        outcome: StreamOutcomeTracker,
     ) -> Self {
         Self {
             inner,
             guard: CancelOnDrop::new(token),
             span,
-            protocol,
-            outcome_recorded: false,
-            saw_error,
+            outcome,
         }
     }
 }
@@ -111,12 +124,7 @@ impl<S: Stream + Unpin> Stream for CancelOnDropStream<S> {
         let poll = Pin::new(&mut this.inner).poll_next(cx);
         if matches!(poll, Poll::Ready(None)) {
             this.guard.disarm();
-            if !this.outcome_recorded {
-                this.outcome_recorded = true;
-                if !this.saw_error.load(std::sync::atomic::Ordering::Acquire) {
-                    metrics::record_request_outcome(this.protocol, "ok");
-                }
-            }
+            this.outcome.record_once(Outcome::Ok);
         }
         poll
     }
@@ -127,12 +135,7 @@ impl<S> Drop for CancelOnDropStream<S> {
         if self.guard.armed {
             let _entered = self.span.enter();
             tracing::debug!("client disconnected; cancelling active stream");
-            if !self.outcome_recorded {
-                self.outcome_recorded = true;
-                if !self.saw_error.load(std::sync::atomic::Ordering::Acquire) {
-                    metrics::record_request_outcome(self.protocol, "cancelled");
-                }
-            }
+            self.outcome.record_once(Outcome::Cancelled);
         }
     }
 }
@@ -148,8 +151,9 @@ pub(crate) struct CollectedCompletion {
 pub(crate) async fn collect_tokens(
     mut token_rx: mpsc::Receiver<Result<TokenEvent, SchedulerError>>,
     cancel: CancellationToken,
+    protocol: Protocol,
 ) -> Result<CollectedCompletion, SchedulerError> {
-    let mut guard = CancelOnDrop::new(cancel);
+    let mut guard = CancelOnDrop::with_cancel_metric(cancel, protocol);
     let mut text = String::new();
     let mut completion_tokens = 0usize;
     let mut finish_reason = FinishReason::Stop;

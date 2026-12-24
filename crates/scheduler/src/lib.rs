@@ -45,12 +45,30 @@ pub enum SchedulerError {
     Engine(#[from] EngineError),
 }
 
+/// RAII guard that increments `llm_queue_depth` on creation (before enqueue) and
+/// decrements it when the request is dequeued or dropped (on send failure or undrained drop).
+pub(crate) struct QueueDepthGuard;
+
+impl QueueDepthGuard {
+    fn new() -> Self {
+        metrics::gauge!("llm_queue_depth").increment(1.0);
+        Self
+    }
+}
+
+impl Drop for QueueDepthGuard {
+    fn drop(&mut self) {
+        metrics::gauge!("llm_queue_depth").decrement(1.0);
+    }
+}
+
 /// Handle returned to HTTP/gRPC handlers for streaming tokens from the scheduler.
 pub struct ScheduledRequest {
     pub request: GenerationRequest,
     pub cancel: CancellationToken,
     pub token_tx: mpsc::Sender<Result<TokenEvent, SchedulerError>>,
     pub submitted_at: Instant,
+    pub(crate) queue_guard: QueueDepthGuard,
 }
 
 /// Single-model registry (extensible to multi-model load/unload).
@@ -104,14 +122,13 @@ impl SchedulerHandle {
             cancel,
             token_tx,
             submitted_at: Instant::now(),
+            queue_guard: QueueDepthGuard::new(),
         };
 
         self.tx.try_send(item).map_err(|err| match err {
             mpsc::error::TrySendError::Full(_) => SchedulerError::QueueFull,
             mpsc::error::TrySendError::Closed(_) => SchedulerError::ShuttingDown,
         })?;
-
-        metrics::gauge!("llm_queue_depth").increment(1.0);
 
         Ok(token_rx)
     }

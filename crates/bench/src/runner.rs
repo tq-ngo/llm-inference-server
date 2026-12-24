@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use clap::ValueEnum;
@@ -32,6 +32,76 @@ pub struct BenchConfig {
     pub requests: usize,
 }
 
+#[derive(Clone)]
+enum BenchClient {
+    Http(reqwest::Client),
+    Grpc(InferenceServiceClient<tonic::transport::Channel>),
+}
+
+impl BenchClient {
+    async fn connect(config: &BenchConfig) -> anyhow::Result<Self> {
+        match config.protocol {
+            Protocol::Http => Ok(Self::Http(
+                reqwest::Client::builder()
+                    .build()
+                    .context("failed to build HTTP client")?,
+            )),
+            Protocol::Grpc => Ok(Self::Grpc(
+                InferenceServiceClient::connect(config.endpoint.clone())
+                    .await
+                    .with_context(|| {
+                        format!("failed to connect to gRPC endpoint {}", config.endpoint)
+                    })?,
+            )),
+        }
+    }
+}
+
+/// Tracks per-request TTFT, ITL, token count, and total latency across streaming chunks.
+struct SampleTracker {
+    start: Instant,
+    ttft: Option<Duration>,
+    last_token_at: Option<Instant>,
+    itl_samples: Vec<Duration>,
+    completion_tokens: usize,
+}
+
+impl SampleTracker {
+    fn start() -> Self {
+        Self {
+            start: Instant::now(),
+            ttft: None,
+            last_token_at: None,
+            itl_samples: Vec::new(),
+            completion_tokens: 0,
+        }
+    }
+
+    fn record_token(&mut self, is_stop_sentinel: bool) {
+        if is_stop_sentinel {
+            return;
+        }
+        let now = Instant::now();
+        if self.ttft.is_none() {
+            self.ttft = Some(now.duration_since(self.start));
+        } else if let Some(prev) = self.last_token_at {
+            self.itl_samples.push(now.duration_since(prev));
+        }
+        self.last_token_at = Some(now);
+        self.completion_tokens += 1;
+    }
+
+    fn finish(self, outcome: RequestOutcome) -> RequestSample {
+        RequestSample {
+            outcome,
+            ttft: self.ttft,
+            itl_samples: self.itl_samples,
+            total_latency: self.start.elapsed(),
+            completion_tokens: self.completion_tokens,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct HttpCompletionRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -56,26 +126,9 @@ pub async fn run_benchmark(config: BenchConfig) -> anyhow::Result<BenchSummary> 
         bail!("concurrency must be at least 1");
     }
 
+    let client = BenchClient::connect(&config).await?;
     let config = Arc::new(config);
     let semaphore = Arc::new(Semaphore::new(config.concurrency));
-
-    let http_client = match config.protocol {
-        Protocol::Http => Some(
-            reqwest::Client::builder()
-                .build()
-                .context("failed to build HTTP client")?,
-        ),
-        Protocol::Grpc => None,
-    };
-
-    let grpc_client = match config.protocol {
-        Protocol::Grpc => Some(
-            InferenceServiceClient::connect(config.endpoint.clone())
-                .await
-                .with_context(|| format!("failed to connect to gRPC endpoint {}", config.endpoint))?,
-        ),
-        Protocol::Http => None,
-    };
 
     let bench_start = Instant::now();
     let mut join_set = JoinSet::new();
@@ -86,18 +139,13 @@ pub async fn run_benchmark(config: BenchConfig) -> anyhow::Result<BenchSummary> 
             .await
             .context("concurrency semaphore closed unexpectedly")?;
         let cfg = Arc::clone(&config);
-        let http = http_client.clone();
-        let grpc = grpc_client.clone();
+        let client = client.clone();
 
         join_set.spawn(async move {
             let _permit = permit;
-            match cfg.protocol {
-                Protocol::Http => {
-                    run_http_request(http.expect("http client initialized"), &cfg).await
-                }
-                Protocol::Grpc => {
-                    run_grpc_request(grpc.expect("grpc client initialized"), &cfg, idx).await
-                }
+            match client {
+                BenchClient::Http(http) => run_http_request(http, &cfg).await,
+                BenchClient::Grpc(grpc) => run_grpc_request(grpc, &cfg, idx).await,
             }
         });
     }
@@ -130,45 +178,21 @@ async fn run_http_request(client: reqwest::Client, cfg: &BenchConfig) -> Request
         stream: true,
     };
 
-    let start = Instant::now();
+    let mut tracker = SampleTracker::start();
     let resp = match client.post(&url).json(&body).send().await {
         Ok(resp) => resp,
-        Err(err) => {
-            return RequestSample {
-                outcome: RequestOutcome::Error(err.to_string()),
-                ttft: None,
-                itl_samples: Vec::new(),
-                total_latency: start.elapsed(),
-                completion_tokens: 0,
-            };
-        }
+        Err(err) => return tracker.finish(RequestOutcome::Error(err.to_string())),
     };
 
     let status = resp.status();
     if status == StatusCode::TOO_MANY_REQUESTS {
-        return RequestSample {
-            outcome: RequestOutcome::RateLimited,
-            ttft: None,
-            itl_samples: Vec::new(),
-            total_latency: start.elapsed(),
-            completion_tokens: 0,
-        };
+        return tracker.finish(RequestOutcome::RateLimited);
     }
     if !status.is_success() {
         let err_text = resp.text().await.unwrap_or_default();
-        return RequestSample {
-            outcome: RequestOutcome::Error(format!("HTTP {status}: {err_text}")),
-            ttft: None,
-            itl_samples: Vec::new(),
-            total_latency: start.elapsed(),
-            completion_tokens: 0,
-        };
+        return tracker.finish(RequestOutcome::Error(format!("HTTP {status}: {err_text}")));
     }
 
-    let mut ttft = None;
-    let mut last_token_at: Option<Instant> = None;
-    let mut itl_samples = Vec::new();
-    let mut completion_tokens = 0usize;
     let mut buf: Vec<u8> = Vec::new();
     let mut current_event: Option<String> = None;
     let mut stream = resp.bytes_stream();
@@ -177,20 +201,13 @@ async fn run_http_request(client: reqwest::Client, cfg: &BenchConfig) -> Request
         let bytes = match chunk_res {
             Ok(b) => b,
             Err(err) => {
-                return RequestSample {
-                    outcome: RequestOutcome::Error(format!("stream read error: {err}")),
-                    ttft,
-                    itl_samples,
-                    total_latency: start.elapsed(),
-                    completion_tokens,
-                };
+                return tracker.finish(RequestOutcome::Error(format!("stream read error: {err}")));
             }
         };
 
         buf.extend_from_slice(&bytes);
         while let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
             let mut line_bytes = buf.drain(..=nl_pos).collect::<Vec<u8>>();
-            // Strip trailing '\n' and optional '\r'.
             if line_bytes.last() == Some(&b'\n') {
                 line_bytes.pop();
             }
@@ -210,13 +227,9 @@ async fn run_http_request(client: reqwest::Client, cfg: &BenchConfig) -> Request
             if let Some(data) = line.strip_prefix("data:") {
                 let payload = data.trim();
                 if current_event.as_deref() == Some("error") {
-                    return RequestSample {
-                        outcome: RequestOutcome::Error(format!("SSE error event: {payload}")),
-                        ttft,
-                        itl_samples,
-                        total_latency: start.elapsed(),
-                        completion_tokens,
-                    };
+                    return tracker.finish(RequestOutcome::Error(format!(
+                        "SSE error event: {payload}"
+                    )));
                 }
 
                 match serde_json::from_str::<SseChunk>(payload) {
@@ -224,40 +237,19 @@ async fn run_http_request(client: reqwest::Client, cfg: &BenchConfig) -> Request
                         let is_stop_sentinel = parsed.is_final
                             && parsed.text.is_empty()
                             && parsed.finish_reason.as_deref() == Some("stop");
-                        if !is_stop_sentinel {
-                            let now = Instant::now();
-                            if ttft.is_none() {
-                                ttft = Some(now.duration_since(start));
-                            } else if let Some(prev) = last_token_at {
-                                itl_samples.push(now.duration_since(prev));
-                            }
-                            last_token_at = Some(now);
-                            completion_tokens += 1;
-                        }
+                        tracker.record_token(is_stop_sentinel);
                     }
                     Err(err) => {
-                        return RequestSample {
-                            outcome: RequestOutcome::Error(format!(
-                                "invalid SSE chunk JSON: {err}"
-                            )),
-                            ttft,
-                            itl_samples,
-                            total_latency: start.elapsed(),
-                            completion_tokens,
-                        };
+                        return tracker.finish(RequestOutcome::Error(format!(
+                            "invalid SSE chunk JSON: {err}"
+                        )));
                     }
                 }
             }
         }
     }
 
-    RequestSample {
-        outcome: RequestOutcome::Ok,
-        ttft,
-        itl_samples,
-        total_latency: start.elapsed(),
-        completion_tokens,
-    }
+    tracker.finish(RequestOutcome::Ok)
 }
 
 async fn run_grpc_request(
@@ -273,69 +265,31 @@ async fn run_grpc_request(
         temperature: cfg.temperature,
     };
 
-    let start = Instant::now();
+    let mut tracker = SampleTracker::start();
     let mut stream = match client.stream_infer(req).await {
         Ok(resp) => resp.into_inner(),
-        Err(status) => {
-            let outcome = if status.code() == Code::ResourceExhausted {
-                RequestOutcome::RateLimited
-            } else {
-                RequestOutcome::Error(format!("gRPC {}: {}", status.code(), status.message()))
-            };
-            return RequestSample {
-                outcome,
-                ttft: None,
-                itl_samples: Vec::new(),
-                total_latency: start.elapsed(),
-                completion_tokens: 0,
-            };
-        }
+        Err(status) => return tracker.finish(grpc_status_outcome(&status)),
     };
-
-    let mut ttft = None;
-    let mut last_token_at: Option<Instant> = None;
-    let mut itl_samples = Vec::new();
-    let mut completion_tokens = 0usize;
 
     loop {
         match stream.message().await {
             Ok(Some(chunk)) => {
                 let is_stop_sentinel =
                     chunk.is_final && chunk.token_text.is_empty() && chunk.finish_reason == "stop";
-                if !is_stop_sentinel {
-                    let now = Instant::now();
-                    if ttft.is_none() {
-                        ttft = Some(now.duration_since(start));
-                    } else if let Some(prev) = last_token_at {
-                        itl_samples.push(now.duration_since(prev));
-                    }
-                    last_token_at = Some(now);
-                    completion_tokens += 1;
-                }
+                tracker.record_token(is_stop_sentinel);
             }
             Ok(None) => break,
-            Err(status) => {
-                let outcome = if status.code() == Code::ResourceExhausted {
-                    RequestOutcome::RateLimited
-                } else {
-                    RequestOutcome::Error(format!("gRPC {}: {}", status.code(), status.message()))
-                };
-                return RequestSample {
-                    outcome,
-                    ttft,
-                    itl_samples,
-                    total_latency: start.elapsed(),
-                    completion_tokens,
-                };
-            }
+            Err(status) => return tracker.finish(grpc_status_outcome(&status)),
         }
     }
 
-    RequestSample {
-        outcome: RequestOutcome::Ok,
-        ttft,
-        itl_samples,
-        total_latency: start.elapsed(),
-        completion_tokens,
+    tracker.finish(RequestOutcome::Ok)
+}
+
+fn grpc_status_outcome(status: &tonic::Status) -> RequestOutcome {
+    if status.code() == Code::ResourceExhausted {
+        RequestOutcome::RateLimited
+    } else {
+        RequestOutcome::Error(format!("gRPC {}: {}", status.code(), status.message()))
     }
 }

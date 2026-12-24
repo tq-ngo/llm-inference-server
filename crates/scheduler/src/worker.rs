@@ -40,7 +40,6 @@ impl SchedulerWorker {
 
         tokio::spawn(async move {
             while let Some(scheduled) = rx.recv().await {
-                metrics::gauge!("llm_queue_depth").decrement(1.0);
                 Self::process_request(scheduled, &registry).await;
             }
             tracing::info!("scheduler worker drained and exited");
@@ -53,7 +52,9 @@ impl SchedulerWorker {
             cancel,
             token_tx,
             submitted_at,
+            queue_guard,
         } = scheduled;
+        drop(queue_guard);
 
         if cancel.is_cancelled() {
             tracing::debug!(request_id = %request.request_id, "skipping cancelled request");

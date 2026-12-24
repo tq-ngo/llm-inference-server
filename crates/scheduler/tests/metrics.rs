@@ -215,3 +215,25 @@ async fn cancelled_and_unknown_model_requests_do_not_leak_gauges() {
     assert_eq!(metric_value(&after, "llm_queue_depth"), Some(0.0));
     assert_eq!(metric_value(&after, "llm_active_requests"), Some(0.0));
 }
+
+#[tokio::test]
+async fn dropping_undrained_queue_receiver_does_not_leak_queue_depth() {
+    let _guard = test_lock().lock().await;
+    let handle = prometheus_handle();
+
+    let (sched, rx) = SchedulerHandle::new(&SchedulerConfig {
+        max_queue_size: 2,
+        ..Default::default()
+    });
+    let _rx1 = sched
+        .submit(
+            make_request("req-u1", "qwen-metrics"),
+            CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(metric_value(&handle.render(), "llm_queue_depth"), Some(1.0));
+
+    // Dropping the receiver without spawning a worker must still decrement llm_queue_depth.
+    drop(rx);
+    assert_eq!(metric_value(&handle.render(), "llm_queue_depth"), Some(0.0));
+}

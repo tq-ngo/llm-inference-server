@@ -1,6 +1,4 @@
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -17,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::metrics::{outcome_for_error, record_request_outcome};
+use crate::metrics::{record_request_outcome, Outcome, Protocol, StreamOutcomeTracker};
 use crate::{collect_tokens, AppState, CancelOnDropStream, DEFAULT_MAX_TOKENS};
 
 #[derive(Debug, Deserialize)]
@@ -147,8 +145,8 @@ async fn completions(
         if stream {
             let req_id = request_id.clone();
             let model_name = model.clone();
-            let saw_error = Arc::new(AtomicBool::new(false));
-            let saw_error_map = Arc::clone(&saw_error);
+            let outcome = StreamOutcomeTracker::new(Protocol::Http);
+            let outcome_map = outcome.clone();
             let event_stream = ReceiverStream::new(token_rx).map(move |item| {
                 let event = match item {
                     Ok(token) => {
@@ -164,9 +162,7 @@ async fn completions(
                         Event::default().data(payload)
                     }
                     Err(err) => {
-                        if !saw_error_map.swap(true, Ordering::AcqRel) {
-                            record_request_outcome("http", outcome_for_error(&err));
-                        }
+                        outcome_map.record_once(Outcome::from_scheduler_error(&err));
                         let payload = serde_json::to_string(&ErrorBody {
                             error: err.to_string(),
                         })
@@ -177,19 +173,18 @@ async fn completions(
                 Ok::<Event, Infallible>(event)
             });
 
-            let guarded =
-                CancelOnDropStream::new(event_stream, cancel, stream_span, "http", saw_error);
+            let guarded = CancelOnDropStream::new(event_stream, cancel, stream_span, outcome);
             return Sse::new(guarded)
                 .keep_alive(KeepAlive::default())
                 .into_response();
         }
 
-        let collected = match collect_tokens(token_rx, cancel).await {
+        let collected = match collect_tokens(token_rx, cancel, Protocol::Http).await {
             Ok(collected) => collected,
             Err(err) => return map_scheduler_error(err),
         };
 
-        record_request_outcome("http", "ok");
+        record_request_outcome(Protocol::Http, Outcome::Ok);
 
         (
             StatusCode::OK,
@@ -208,7 +203,7 @@ async fn completions(
 }
 
 fn map_scheduler_error(err: SchedulerError) -> Response {
-    record_request_outcome("http", outcome_for_error(&err));
+    record_request_outcome(Protocol::Http, Outcome::from_scheduler_error(&err));
     let status = match &err {
         SchedulerError::QueueFull => StatusCode::TOO_MANY_REQUESTS,
         SchedulerError::Engine(EngineError::ModelNotFound(_)) => StatusCode::NOT_FOUND,
