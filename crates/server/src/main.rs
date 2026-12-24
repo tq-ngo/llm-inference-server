@@ -71,7 +71,10 @@ async fn main() -> anyhow::Result<()> {
     let (scheduler, rx) = SchedulerHandle::new(&scheduler_config);
     let worker_handle = SchedulerWorker::spawn(rx, Arc::clone(&registry));
 
-    let state = AppState::new(scheduler, registry, default_model);
+    let metrics_handle = server::metrics::init_prometheus_recorder()
+        .context("failed to install Prometheus metrics recorder")?;
+
+    let state = AppState::new(scheduler, registry, default_model).with_metrics(metrics_handle);
     let http_router = http::router(state.clone());
     let grpc_service = InferenceGrpcService::new(state.clone());
 

@@ -1,5 +1,6 @@
 pub mod grpc;
 pub mod http;
+pub mod metrics;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -7,6 +8,7 @@ use std::task::{Context, Poll};
 
 use engine::{FinishReason, TokenEvent};
 use futures::Stream;
+use metrics_exporter_prometheus::PrometheusHandle;
 use scheduler::{ModelRegistry, SchedulerError, SchedulerHandle};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +23,7 @@ pub struct AppState {
     pub scheduler: SchedulerHandle,
     pub registry: Arc<ModelRegistry>,
     pub default_model: String,
+    pub metrics: Option<PrometheusHandle>,
 }
 
 impl AppState {
@@ -33,7 +36,13 @@ impl AppState {
             scheduler,
             registry,
             default_model: default_model.into(),
+            metrics: None,
         }
+    }
+
+    pub fn with_metrics(mut self, handle: PrometheusHandle) -> Self {
+        self.metrics = Some(handle);
+        self
     }
 }
 
@@ -62,20 +71,33 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Stream wrapper that keeps polls and disconnects inside the request's tracing [`Span`]
-/// and cancels the associated [`CancellationToken`] if dropped before natural completion.
+/// Stream wrapper that keeps polls and disconnects inside the request's tracing [`Span`],
+/// cancels the associated [`CancellationToken`] if dropped before natural completion, and
+/// records the final streaming outcome metric once.
 pub struct CancelOnDropStream<S> {
     inner: S,
     guard: CancelOnDrop,
     span: Span,
+    protocol: &'static str,
+    outcome_recorded: bool,
+    saw_error: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<S> CancelOnDropStream<S> {
-    pub fn new(inner: S, token: CancellationToken, span: Span) -> Self {
+    pub fn new(
+        inner: S,
+        token: CancellationToken,
+        span: Span,
+        protocol: &'static str,
+        saw_error: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         Self {
             inner,
             guard: CancelOnDrop::new(token),
             span,
+            protocol,
+            outcome_recorded: false,
+            saw_error,
         }
     }
 }
@@ -89,6 +111,12 @@ impl<S: Stream + Unpin> Stream for CancelOnDropStream<S> {
         let poll = Pin::new(&mut this.inner).poll_next(cx);
         if matches!(poll, Poll::Ready(None)) {
             this.guard.disarm();
+            if !this.outcome_recorded {
+                this.outcome_recorded = true;
+                if !this.saw_error.load(std::sync::atomic::Ordering::Acquire) {
+                    metrics::record_request_outcome(this.protocol, "ok");
+                }
+            }
         }
         poll
     }
@@ -99,6 +127,12 @@ impl<S> Drop for CancelOnDropStream<S> {
         if self.guard.armed {
             let _entered = self.span.enter();
             tracing::debug!("client disconnected; cancelling active stream");
+            if !self.outcome_recorded {
+                self.outcome_recorded = true;
+                if !self.saw_error.load(std::sync::atomic::Ordering::Acquire) {
+                    metrics::record_request_outcome(self.protocol, "cancelled");
+                }
+            }
         }
     }
 }

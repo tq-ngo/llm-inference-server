@@ -1,6 +1,7 @@
 mod worker;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use engine::{EngineError, GenerationRequest, InferenceBackend, TokenEvent};
 use thiserror::Error;
@@ -49,6 +50,7 @@ pub struct ScheduledRequest {
     pub request: GenerationRequest,
     pub cancel: CancellationToken,
     pub token_tx: mpsc::Sender<Result<TokenEvent, SchedulerError>>,
+    pub submitted_at: Instant,
 }
 
 /// Single-model registry (extensible to multi-model load/unload).
@@ -101,12 +103,15 @@ impl SchedulerHandle {
             request,
             cancel,
             token_tx,
+            submitted_at: Instant::now(),
         };
 
         self.tx.try_send(item).map_err(|err| match err {
             mpsc::error::TrySendError::Full(_) => SchedulerError::QueueFull,
             mpsc::error::TrySendError::Closed(_) => SchedulerError::ShuttingDown,
         })?;
+
+        metrics::gauge!("llm_queue_depth").increment(1.0);
 
         Ok(token_rx)
     }

@@ -1,4 +1,5 @@
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use engine::{EngineError, GenerationRequest, InferenceBackend, TokenEvent};
@@ -16,6 +17,7 @@ use tonic::{Request, Response, Status};
 use tracing::Instrument;
 use uuid::Uuid;
 
+use crate::metrics::{outcome_for_error, record_request_outcome};
 use crate::{
     collect_tokens, finish_reason_as_str, AppState, CancelOnDropStream, DEFAULT_MAX_TOKENS,
 };
@@ -134,6 +136,8 @@ impl InferenceService for InferenceGrpcService {
                 .await
                 .map_err(map_grpc_error)?;
 
+            record_request_outcome("grpc", "ok");
+
             Ok(Response::new(InferResponse {
                 request_id: submitted.request_id,
                 model_name: submitted.model_name,
@@ -165,6 +169,8 @@ impl InferenceService for InferenceGrpcService {
 
         async move {
             let req_id = submitted.request_id;
+            let saw_error = Arc::new(AtomicBool::new(false));
+            let saw_error_map = Arc::clone(&saw_error);
             let chunk_stream = ReceiverStream::new(submitted.token_rx).map(move |item| match item {
                 Ok(token) => Ok(InferStreamChunk {
                     request_id: req_id.clone(),
@@ -175,10 +181,21 @@ impl InferenceService for InferenceGrpcService {
                         .map(|r| finish_reason_as_str(r).to_string())
                         .unwrap_or_default(),
                 }),
-                Err(err) => Err(map_grpc_error(err)),
+                Err(err) => {
+                    if !saw_error_map.swap(true, Ordering::AcqRel) {
+                        record_request_outcome("grpc", outcome_for_error(&err));
+                    }
+                    Err(map_grpc_status(&err))
+                }
             });
 
-            let guarded = CancelOnDropStream::new(chunk_stream, submitted.cancel, stream_span);
+            let guarded = CancelOnDropStream::new(
+                chunk_stream,
+                submitted.cancel,
+                stream_span,
+                "grpc",
+                saw_error,
+            );
             Ok(Response::new(Box::pin(guarded) as Self::StreamInferStream))
         }
         .instrument(span)
@@ -187,7 +204,12 @@ impl InferenceService for InferenceGrpcService {
 }
 
 fn map_grpc_error(err: SchedulerError) -> Status {
-    match &err {
+    record_request_outcome("grpc", outcome_for_error(&err));
+    map_grpc_status(&err)
+}
+
+fn map_grpc_status(err: &SchedulerError) -> Status {
+    match err {
         SchedulerError::QueueFull => Status::resource_exhausted(err.to_string()),
         SchedulerError::Engine(EngineError::ModelNotFound(_)) => Status::not_found(err.to_string()),
         SchedulerError::ShuttingDown => Status::unavailable(err.to_string()),

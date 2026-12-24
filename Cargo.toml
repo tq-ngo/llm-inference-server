@@ -27,6 +27,7 @@ futures = "0.3"
 
 # HTTP & gRPC
 axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 tonic = "0.12"
 tonic-build = "0.12"
 prost = "0.13"

@@ -1,8 +1,26 @@
 use std::sync::Arc;
+use std::time::Instant;
 
+use engine::FinishReason;
 use tokio::sync::mpsc;
 
 use crate::{ModelRegistry, ScheduledRequest, SchedulerError};
+
+/// RAII guard that keeps `llm_active_requests` balanced even on early returns or panics.
+struct ActiveRequestGuard;
+
+impl ActiveRequestGuard {
+    fn new() -> Self {
+        metrics::gauge!("llm_active_requests").increment(1.0);
+        Self
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        metrics::gauge!("llm_active_requests").decrement(1.0);
+    }
+}
 
 /// Background worker that consumes queued requests in FIFO order and runs
 /// synchronous model inference on Tokio's blocking thread pool.
@@ -17,8 +35,12 @@ impl SchedulerWorker {
         mut rx: mpsc::Receiver<ScheduledRequest>,
         registry: Arc<ModelRegistry>,
     ) -> tokio::task::JoinHandle<()> {
+        metrics::gauge!("llm_queue_depth").increment(0.0);
+        metrics::gauge!("llm_active_requests").increment(0.0);
+
         tokio::spawn(async move {
             while let Some(scheduled) = rx.recv().await {
+                metrics::gauge!("llm_queue_depth").decrement(1.0);
                 Self::process_request(scheduled, &registry).await;
             }
             tracing::info!("scheduler worker drained and exited");
@@ -30,6 +52,7 @@ impl SchedulerWorker {
             request,
             cancel,
             token_tx,
+            submitted_at,
         } = scheduled;
 
         if cancel.is_cancelled() {
@@ -54,6 +77,9 @@ impl SchedulerWorker {
             }
         };
 
+        let _active_guard = ActiveRequestGuard::new();
+        metrics::histogram!("llm_batch_size").record(1.0);
+
         let request_id = request.request_id.clone();
         let err_tx = token_tx.clone();
         let join_result = tokio::task::spawn_blocking(move || {
@@ -66,7 +92,27 @@ impl SchedulerWorker {
                 }
             };
 
-            let mut on_token = |event| {
+            let mut last_token_at: Option<Instant> = None;
+            let mut on_token = |event: engine::TokenEvent| {
+                let is_stop_sentinel = event.is_final
+                    && event.text.is_empty()
+                    && event.finish_reason == Some(FinishReason::Stop);
+                if !is_stop_sentinel {
+                    let now = Instant::now();
+                    match last_token_at {
+                        None => {
+                            metrics::histogram!("llm_ttft_seconds")
+                                .record(now.duration_since(submitted_at).as_secs_f64());
+                        }
+                        Some(prev) => {
+                            metrics::histogram!("llm_itl_seconds")
+                                .record(now.duration_since(prev).as_secs_f64());
+                        }
+                    }
+                    last_token_at = Some(now);
+                    metrics::counter!("llm_tokens_generated_total").increment(1);
+                }
+
                 if token_tx.blocking_send(Ok(event)).is_err() {
                     cancel.cancel();
                 }

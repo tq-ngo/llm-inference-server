@@ -1,7 +1,9 @@
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
 
+use crate::metrics::{outcome_for_error, record_request_outcome};
 use crate::{collect_tokens, AppState, CancelOnDropStream, DEFAULT_MAX_TOKENS};
 
 #[derive(Debug, Deserialize)]
@@ -56,8 +59,28 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics_handler))
         .route("/v1/completions", post(completions))
         .with_state(state)
+}
+
+async fn metrics_handler(State(state): State<AppState>) -> Response {
+    match &state.metrics {
+        Some(handle) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            handle.render(),
+        )
+            .into_response(),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "metrics recorder not configured\n",
+        )
+            .into_response(),
+    }
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -124,6 +147,8 @@ async fn completions(
         if stream {
             let req_id = request_id.clone();
             let model_name = model.clone();
+            let saw_error = Arc::new(AtomicBool::new(false));
+            let saw_error_map = Arc::clone(&saw_error);
             let event_stream = ReceiverStream::new(token_rx).map(move |item| {
                 let event = match item {
                     Ok(token) => {
@@ -139,6 +164,9 @@ async fn completions(
                         Event::default().data(payload)
                     }
                     Err(err) => {
+                        if !saw_error_map.swap(true, Ordering::AcqRel) {
+                            record_request_outcome("http", outcome_for_error(&err));
+                        }
                         let payload = serde_json::to_string(&ErrorBody {
                             error: err.to_string(),
                         })
@@ -149,7 +177,8 @@ async fn completions(
                 Ok::<Event, Infallible>(event)
             });
 
-            let guarded = CancelOnDropStream::new(event_stream, cancel, stream_span);
+            let guarded =
+                CancelOnDropStream::new(event_stream, cancel, stream_span, "http", saw_error);
             return Sse::new(guarded)
                 .keep_alive(KeepAlive::default())
                 .into_response();
@@ -159,6 +188,8 @@ async fn completions(
             Ok(collected) => collected,
             Err(err) => return map_scheduler_error(err),
         };
+
+        record_request_outcome("http", "ok");
 
         (
             StatusCode::OK,
@@ -177,6 +208,7 @@ async fn completions(
 }
 
 fn map_scheduler_error(err: SchedulerError) -> Response {
+    record_request_outcome("http", outcome_for_error(&err));
     let status = match &err {
         SchedulerError::QueueFull => StatusCode::TOO_MANY_REQUESTS,
         SchedulerError::Engine(EngineError::ModelNotFound(_)) => StatusCode::NOT_FOUND,
