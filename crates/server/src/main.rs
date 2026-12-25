@@ -33,6 +33,14 @@ struct Args {
     /// Maximum number of requests waiting in the bounded scheduler queue
     #[arg(long, default_value_t = 64)]
     max_queue_size: usize,
+
+    /// Maximum number of requests processed together in a dynamic batch (1 = FIFO)
+    #[arg(long, default_value_t = 1)]
+    max_batch_size: usize,
+
+    /// Maximum wait window (ms) before dispatching a partial dynamic batch
+    #[arg(long, default_value_t = 25)]
+    max_queue_delay_ms: u64,
 }
 
 #[tokio::main]
@@ -51,6 +59,8 @@ async fn main() -> anyhow::Result<()> {
         grpc_addr = %args.grpc_addr,
         model_id = %args.model_id,
         max_queue_size = args.max_queue_size,
+        max_batch_size = args.max_batch_size,
+        max_queue_delay_ms = args.max_queue_delay_ms,
         device = ?device,
         "loading model"
     );
@@ -66,10 +76,12 @@ async fn main() -> anyhow::Result<()> {
 
     let scheduler_config = SchedulerConfig {
         max_queue_size: args.max_queue_size,
-        ..Default::default()
+        max_batch_size: args.max_batch_size,
+        max_queue_delay_ms: args.max_queue_delay_ms,
     };
     let (scheduler, rx) = SchedulerHandle::new(&scheduler_config);
-    let worker_handle = SchedulerWorker::spawn(rx, Arc::clone(&registry));
+    let worker_handle =
+        SchedulerWorker::spawn_with_config(rx, Arc::clone(&registry), scheduler_config);
 
     let metrics_handle = server::metrics::init_prometheus_recorder()
         .context("failed to install Prometheus metrics recorder")?;

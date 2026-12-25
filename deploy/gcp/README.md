@@ -114,7 +114,7 @@ Restrict HTTP (`8080`) and gRPC (`8081`) to **only your current public IPv4 addr
    - *(GPU VMs)* If prompted on first login to install NVIDIA drivers, type `y` and press **Enter**, then verify with `nvidia-smi`.
 2. Clone the repository:
    ```bash
-   git clone https://github.com/tquang92/llm-inference-server.git
+   git clone https://github.com/tq-ngo/llm-inference-server.git
    cd llm-inference-server
    ```
 3. Build & run the container matching your VM:

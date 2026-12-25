@@ -7,11 +7,22 @@ This document tracks serving latency and throughput across scheduling strategies
 Start the server (CPU example; add `--features metal` on Apple Silicon or `--features cuda` on NVIDIA GPUs):
 
 ```bash
+# FIFO baseline (max_batch_size = 1)
 cargo run --release -p server -- \
   --http-addr 127.0.0.1:8080 \
   --grpc-addr 127.0.0.1:8081 \
   --model-id Qwen/Qwen2.5-0.5B-Instruct \
-  --max-queue-size 64
+  --max-queue-size 64 \
+  --max-batch-size 1
+
+# Dynamic batching (batch up to 8 requests within 25 ms)
+cargo run --release -p server -- \
+  --http-addr 127.0.0.1:8080 \
+  --grpc-addr 127.0.0.1:8081 \
+  --model-id Qwen/Qwen2.5-0.5B-Instruct \
+  --max-queue-size 64 \
+  --max-batch-size 8 \
+  --max-queue-delay-ms 25
 ```
 
 Run the load generator against HTTP/SSE (`:8080`) or gRPC (`:8081`):

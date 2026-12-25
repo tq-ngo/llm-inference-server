@@ -1,52 +1,91 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use engine::FinishReason;
+use engine::{BatchItem, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
-use crate::{ModelRegistry, ScheduledRequest, SchedulerError};
+use crate::{ModelRegistry, ScheduledRequest, SchedulerConfig, SchedulerError};
 
 /// RAII guard that keeps `llm_active_requests` balanced even on early returns or panics.
-struct ActiveRequestGuard;
+struct ActiveBatchGuard {
+    count: usize,
+}
 
-impl ActiveRequestGuard {
-    fn new() -> Self {
-        metrics::gauge!("llm_active_requests").increment(1.0);
-        Self
+impl ActiveBatchGuard {
+    fn new(count: usize) -> Self {
+        metrics::gauge!("llm_active_requests").increment(count as f64);
+        Self { count }
     }
 }
 
-impl Drop for ActiveRequestGuard {
+impl Drop for ActiveBatchGuard {
     fn drop(&mut self) {
-        metrics::gauge!("llm_active_requests").decrement(1.0);
+        metrics::gauge!("llm_active_requests").decrement(self.count as f64);
     }
 }
 
-/// Background worker that consumes queued requests in FIFO order and runs
-/// synchronous model inference on Tokio's blocking thread pool.
+struct PreparedRequest {
+    request: GenerationRequest,
+    cancel: CancellationToken,
+    token_tx: mpsc::Sender<Result<TokenEvent, SchedulerError>>,
+    submitted_at: Instant,
+}
+
+/// Background worker that consumes queued requests (in FIFO or dynamic-batching mode) and
+/// runs synchronous model inference on Tokio's blocking thread pool.
 pub struct SchedulerWorker;
 
 impl SchedulerWorker {
-    /// Spawn the FIFO scheduler worker loop on the Tokio runtime.
+    /// Spawn a FIFO (`max_batch_size = 1`) scheduler worker loop on the Tokio runtime.
     ///
     /// The worker drains all queued and in-flight requests once all
     /// [`crate::SchedulerHandle`] clones are dropped, then exits cleanly.
     pub fn spawn(
+        rx: mpsc::Receiver<ScheduledRequest>,
+        registry: Arc<ModelRegistry>,
+    ) -> tokio::task::JoinHandle<()> {
+        Self::spawn_with_config(
+            rx,
+            registry,
+            SchedulerConfig {
+                max_batch_size: 1,
+                max_queue_delay_ms: 0,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Spawn a scheduler worker configured with `max_batch_size` and `max_queue_delay_ms`.
+    ///
+    /// When `max_batch_size > 1`, the worker collects up to `max_batch_size` ready requests
+    /// within `max_queue_delay_ms` and dispatches them together via
+    /// [`InferenceBackend::generate_batch`].
+    pub fn spawn_with_config(
         mut rx: mpsc::Receiver<ScheduledRequest>,
         registry: Arc<ModelRegistry>,
+        config: SchedulerConfig,
     ) -> tokio::task::JoinHandle<()> {
         metrics::gauge!("llm_queue_depth").increment(0.0);
         metrics::gauge!("llm_active_requests").increment(0.0);
 
+        let max_batch_size = config.max_batch_size.max(1);
+        let max_queue_delay = Duration::from_millis(config.max_queue_delay_ms);
+
         tokio::spawn(async move {
-            while let Some(scheduled) = rx.recv().await {
-                Self::process_request(scheduled, &registry).await;
+            while let Some((backend, batch)) =
+                Self::collect_batch(&mut rx, &registry, max_batch_size, max_queue_delay).await
+            {
+                Self::process_batch(backend, batch).await;
             }
             tracing::info!("scheduler worker drained and exited");
         })
     }
 
-    async fn process_request(scheduled: ScheduledRequest, registry: &ModelRegistry) {
+    async fn prepare_request(
+        scheduled: ScheduledRequest,
+        registry: &ModelRegistry,
+    ) -> Option<(Arc<dyn InferenceBackend>, PreparedRequest)> {
         let ScheduledRequest {
             request,
             cancel,
@@ -58,7 +97,7 @@ impl SchedulerWorker {
 
         if cancel.is_cancelled() {
             tracing::debug!(request_id = %request.request_id, "skipping cancelled request");
-            return;
+            return None;
         }
 
         if token_tx.is_closed() {
@@ -67,75 +106,174 @@ impl SchedulerWorker {
                 request_id = %request.request_id,
                 "skipping request with disconnected client"
             );
-            return;
+            return None;
         }
 
         let backend = match registry.get(&request.model_name) {
             Ok(backend) => backend,
             Err(err) => {
                 let _ = token_tx.send(Err(SchedulerError::Engine(err))).await;
-                return;
+                return None;
             }
         };
 
-        let _active_guard = ActiveRequestGuard::new();
-        metrics::histogram!("llm_batch_size").record(1.0);
+        Some((
+            backend,
+            PreparedRequest {
+                request,
+                cancel,
+                token_tx,
+                submitted_at,
+            },
+        ))
+    }
 
-        let request_id = request.request_id.clone();
-        let err_tx = token_tx.clone();
-        let join_result = tokio::task::spawn_blocking(move || {
-            let is_cancelled = || {
-                if token_tx.is_closed() {
-                    cancel.cancel();
-                    true
-                } else {
-                    cancel.is_cancelled()
+    async fn collect_batch(
+        rx: &mut mpsc::Receiver<ScheduledRequest>,
+        registry: &ModelRegistry,
+        max_batch_size: usize,
+        max_queue_delay: Duration,
+    ) -> Option<(Arc<dyn InferenceBackend>, Vec<PreparedRequest>)> {
+        let (backend, first) = loop {
+            let scheduled = rx.recv().await?;
+            if let Some(prepared) = Self::prepare_request(scheduled, registry).await {
+                break prepared;
+            }
+        };
+
+        let mut batch = Vec::with_capacity(max_batch_size);
+        batch.push(first);
+
+        if max_batch_size <= 1 {
+            return Some((backend, batch));
+        }
+
+        let deadline = tokio::time::Instant::now() + max_queue_delay;
+        while batch.len() < max_batch_size {
+            match rx.try_recv() {
+                Ok(scheduled) => {
+                    if let Some((_b, prepared)) = Self::prepare_request(scheduled, registry).await {
+                        batch.push(prepared);
+                    }
+                    continue;
                 }
-            };
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
 
-            let mut last_token_at: Option<Instant> = None;
-            let mut on_token = |event: engine::TokenEvent| {
-                let is_stop_sentinel = event.is_final
-                    && event.text.is_empty()
-                    && event.finish_reason == Some(FinishReason::Stop);
-                if !is_stop_sentinel {
-                    let now = Instant::now();
-                    match last_token_at {
-                        None => {
-                            metrics::histogram!("llm_ttft_seconds")
-                                .record(now.duration_since(submitted_at).as_secs_f64());
-                        }
-                        Some(prev) => {
-                            metrics::histogram!("llm_itl_seconds")
-                                .record(now.duration_since(prev).as_secs_f64());
+            if max_queue_delay.is_zero() || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(scheduled)) => {
+                    if let Some((_b, prepared)) = Self::prepare_request(scheduled, registry).await {
+                        batch.push(prepared);
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        Some((backend, batch))
+    }
+
+    async fn process_batch(backend: Arc<dyn InferenceBackend>, batch: Vec<PreparedRequest>) {
+        let batch_size = batch.len();
+        let _active_guard = ActiveBatchGuard::new(batch_size);
+        metrics::histogram!("llm_batch_size").record(batch_size as f64);
+
+        let err_targets: Vec<(String, mpsc::Sender<Result<TokenEvent, SchedulerError>>)> = batch
+            .iter()
+            .map(|p| (p.request.request_id.clone(), p.token_tx.clone()))
+            .collect();
+
+        let join_result = tokio::task::spawn_blocking(move || {
+            let cancel_fns: Vec<_> = batch
+                .iter()
+                .map(|item| {
+                    let cancel = item.cancel.clone();
+                    let tx = item.token_tx.clone();
+                    move || {
+                        if tx.is_closed() {
+                            cancel.cancel();
+                            true
+                        } else {
+                            cancel.is_cancelled()
                         }
                     }
-                    last_token_at = Some(now);
-                    metrics::counter!("llm_tokens_generated_total").increment(1);
-                }
+                })
+                .collect();
 
-                if token_tx.blocking_send(Ok(event)).is_err() {
-                    cancel.cancel();
-                }
-            };
+            let mut token_fns: Vec<_> = batch
+                .iter()
+                .map(|item| {
+                    let cancel = item.cancel.clone();
+                    let tx = item.token_tx.clone();
+                    let submitted_at = item.submitted_at;
+                    let mut last_token_at: Option<Instant> = None;
+                    move |event: TokenEvent| {
+                        let is_stop_sentinel = event.is_final
+                            && event.text.is_empty()
+                            && event.finish_reason == Some(FinishReason::Stop);
+                        if !is_stop_sentinel {
+                            let now = Instant::now();
+                            match last_token_at {
+                                None => {
+                                    metrics::histogram!("llm_ttft_seconds")
+                                        .record(now.duration_since(submitted_at).as_secs_f64());
+                                }
+                                Some(prev) => {
+                                    metrics::histogram!("llm_itl_seconds")
+                                        .record(now.duration_since(prev).as_secs_f64());
+                                }
+                            }
+                            last_token_at = Some(now);
+                            metrics::counter!("llm_tokens_generated_total").increment(1);
+                        }
 
-            if let Err(err) = backend.generate(&request, &is_cancelled, &mut on_token) {
-                let _ = token_tx.blocking_send(Err(SchedulerError::Engine(err)));
+                        if tx.blocking_send(Ok(event)).is_err() {
+                            cancel.cancel();
+                        }
+                    }
+                })
+                .collect();
+
+            let mut batch_items: Vec<BatchItem<'_>> = batch
+                .iter()
+                .zip(cancel_fns.iter())
+                .zip(token_fns.iter_mut())
+                .map(|((item, is_cancelled), on_token)| BatchItem {
+                    request: &item.request,
+                    is_cancelled,
+                    on_token,
+                })
+                .collect();
+
+            let results = backend.generate_batch(&mut batch_items);
+            for (item, res) in batch.iter().zip(results) {
+                if let Err(err) = res {
+                    let _ = item
+                        .token_tx
+                        .blocking_send(Err(SchedulerError::Engine(err)));
+                }
             }
         })
         .await;
 
         if let Err(join_err) = join_result {
-            tracing::error!(
-                request_id = %request_id,
-                error = %join_err,
-                "inference blocking task failed"
-            );
-            let _ = err_tx
-                .send(Err(SchedulerError::Engine(engine::EngineError::Inference(
-                    format!("inference worker panicked: {join_err}"),
-                ))))
-                .await;
+            for (request_id, err_tx) in err_targets {
+                tracing::error!(
+                    request_id = %request_id,
+                    error = %join_err,
+                    "inference blocking task failed"
+                );
+                let _ = err_tx
+                    .send(Err(SchedulerError::Engine(engine::EngineError::Inference(
+                        format!("inference worker panicked: {join_err}"),
+                    ))))
+                    .await;
+            }
         }
     }
 }

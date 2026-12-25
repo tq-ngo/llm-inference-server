@@ -1,7 +1,7 @@
 mod generate;
 mod qwen2;
 
-pub use qwen2::{select_dtype, Qwen2Backend, QWEN2_STOP_TOKEN_IDS};
+pub use qwen2::{select_dtype, Qwen2Backend, QWEN2_PAD_TOKEN_ID, QWEN2_STOP_TOKEN_IDS};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -45,6 +45,13 @@ pub enum EngineError {
     Inference(String),
 }
 
+/// A single request participating in a batched generation call.
+pub struct BatchItem<'a> {
+    pub request: &'a GenerationRequest,
+    pub is_cancelled: &'a (dyn Fn() -> bool + Sync),
+    pub on_token: &'a mut dyn FnMut(TokenEvent),
+}
+
 /// Core abstraction implemented by the `candle` Qwen2.5 backend (and test doubles).
 pub trait InferenceBackend: Send + Sync {
     fn model_name(&self) -> &str;
@@ -63,6 +70,18 @@ pub trait InferenceBackend: Send + Sync {
         is_cancelled: &(dyn Fn() -> bool + Sync),
         on_token: &mut dyn FnMut(TokenEvent),
     ) -> Result<FinishReason, EngineError>;
+
+    /// Run prefill + decode for a batch of requests together, streaming tokens per request.
+    ///
+    /// Defaults to sequential execution via [`Self::generate`] so simple backends and test
+    /// doubles work without extra boilerplate. Backends that support batched forward passes
+    /// override this to share matrix multiplications across the batch.
+    fn generate_batch(&self, batch: &mut [BatchItem<'_>]) -> Vec<Result<FinishReason, EngineError>> {
+        batch
+            .iter_mut()
+            .map(|item| self.generate(item.request, item.is_cancelled, item.on_token))
+            .collect()
+    }
 }
 
 /// Select the compute device based on enabled Cargo features (`cuda`, `metal`, or `cpu`).

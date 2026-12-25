@@ -10,11 +10,16 @@ use serde::Deserialize;
 use tokenizers::Tokenizer;
 use tracing::info;
 
-use crate::generate::{run_generation, CausalLm, GenerateParams};
-use crate::{EngineError, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
+use crate::generate::{
+    run_batched_generation, run_generation, BatchedItemParams, CausalLm, GenerateParams,
+};
+use crate::{BatchItem, EngineError, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
 
 /// Stop token IDs for Qwen2.5 (`<|im_end|>` and `<|endoftext|>`).
 pub const QWEN2_STOP_TOKEN_IDS: [u32; 2] = [151_645, 151_643];
+
+/// Pad token ID for Qwen2.5 (`<|endoftext|>`), used to left-pad mixed-length prompts in a batch.
+pub const QWEN2_PAD_TOKEN_ID: u32 = 151_643;
 
 /// Select the compute dtype for a target device.
 ///
@@ -272,6 +277,115 @@ impl InferenceBackend for Qwen2Backend {
             },
             on_token,
         )
+    }
+
+    fn generate_batch(&self, batch: &mut [BatchItem<'_>]) -> Vec<Result<FinishReason, EngineError>> {
+        if batch.is_empty() {
+            return Vec::new();
+        }
+        if batch.len() == 1 {
+            let item = &mut batch[0];
+            return vec![self.generate(item.request, item.is_cancelled, item.on_token)];
+        }
+
+        let mut results: Vec<Option<Result<FinishReason, EngineError>>> =
+            (0..batch.len()).map(|_| None).collect();
+        let mut encoded_prompts: Vec<Vec<u32>> = Vec::with_capacity(batch.len());
+
+        for (idx, item) in batch.iter().enumerate() {
+            if (item.is_cancelled)() {
+                results[idx] = Some(Ok(FinishReason::Cancelled));
+                encoded_prompts.push(Vec::new());
+                continue;
+            }
+            match self.encode(&item.request.prompt) {
+                Ok(tokens) => encoded_prompts.push(tokens),
+                Err(err) => {
+                    results[idx] = Some(Err(err));
+                    encoded_prompts.push(Vec::new());
+                }
+            }
+        }
+
+        let valid_indices: Vec<usize> = results
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, res)| res.is_none().then_some(idx))
+            .collect();
+
+        if valid_indices.is_empty() {
+            return results
+                .into_iter()
+                .map(|r| r.expect("all items already resolved"))
+                .collect();
+        }
+
+        let mut model = match self.model.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                for idx in valid_indices {
+                    results[idx] = Some(Err(EngineError::Inference(
+                        "model mutex poisoned".to_string(),
+                    )));
+                }
+                return results
+                    .into_iter()
+                    .map(|r| r.expect("all items resolved"))
+                    .collect();
+            }
+        };
+
+        type DecodeFn<'a> = Box<dyn FnMut(u32) -> Result<Option<String>, EngineError> + 'a>;
+        let mut decode_closures: Vec<DecodeFn<'_>> = valid_indices
+            .iter()
+            .map(|_| {
+                let mut stream = self.tokenizer.decode_stream(true);
+                Box::new(move |token_id: u32| {
+                    stream
+                        .step(token_id)
+                        .map_err(|e| EngineError::Tokenization(e.to_string()))
+                }) as DecodeFn<'_>
+            })
+            .collect();
+
+        let mut valid_set = vec![false; batch.len()];
+        for &idx in &valid_indices {
+            valid_set[idx] = true;
+        }
+
+        let mut batched_items = Vec::with_capacity(valid_indices.len());
+        let mut decode_iter = decode_closures.iter_mut();
+        for (idx, item) in batch.iter_mut().enumerate() {
+            if !valid_set[idx] {
+                continue;
+            }
+            let decode_fn = decode_iter.next().expect("aligned decode closure");
+            batched_items.push(BatchedItemParams {
+                prompt_tokens: &encoded_prompts[idx],
+                max_tokens: item.request.max_tokens,
+                temperature: item.request.temperature,
+                is_cancelled: item.is_cancelled,
+                decode_next: decode_fn.as_mut(),
+                on_token: item.on_token,
+            });
+        }
+
+        let batch_results = run_batched_generation(
+            &mut *model,
+            &mut batched_items,
+            &QWEN2_STOP_TOKEN_IDS,
+            QWEN2_PAD_TOKEN_ID,
+            &self.device,
+        );
+
+        for (idx, res) in valid_indices.into_iter().zip(batch_results) {
+            results[idx] = Some(res);
+        }
+
+        results
+            .into_iter()
+            .map(|r| r.expect("all batch items have results"))
+            .collect()
     }
 }
 
