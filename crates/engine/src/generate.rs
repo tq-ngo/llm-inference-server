@@ -19,6 +19,38 @@ pub(crate) struct GenerateParams<'a> {
     pub device: &'a Device,
 }
 
+fn validate_request(
+    prompt_tokens: &[u32],
+    max_tokens: usize,
+    temperature: f32,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Result<FinishReason, EngineError>> {
+    if !temperature.is_finite() {
+        Some(Err(EngineError::Inference(
+            "temperature must be a finite number".to_string(),
+        )))
+    } else if prompt_tokens.is_empty() {
+        Some(Err(EngineError::Tokenization(
+            "prompt tokenized to zero tokens".to_string(),
+        )))
+    } else if is_cancelled() {
+        Some(Ok(FinishReason::Cancelled))
+    } else if max_tokens == 0 {
+        Some(Ok(FinishReason::Length))
+    } else {
+        None
+    }
+}
+
+fn build_logits_processor(seed: u64, temperature: f32) -> LogitsProcessor {
+    let temp = if temperature <= 0.0 {
+        None
+    } else {
+        Some(f64::from(temperature))
+    };
+    LogitsProcessor::new(seed, temp, None)
+}
+
 pub(crate) fn run_generation<M: CausalLm>(
     model: &mut M,
     params: &GenerateParams<'_>,
@@ -26,37 +58,21 @@ pub(crate) fn run_generation<M: CausalLm>(
     decode_next: &mut dyn FnMut(u32) -> Result<Option<String>, EngineError>,
     on_token: &mut dyn FnMut(TokenEvent),
 ) -> Result<FinishReason, EngineError> {
-    if !params.temperature.is_finite() {
-        return Err(EngineError::Inference(
-            "temperature must be a finite number".to_string(),
-        ));
-    }
-
-    if params.prompt_tokens.is_empty() {
-        return Err(EngineError::Tokenization(
-            "prompt tokenized to zero tokens".to_string(),
-        ));
-    }
-
-    if is_cancelled() {
-        return Ok(FinishReason::Cancelled);
-    }
-
-    if params.max_tokens == 0 {
-        return Ok(FinishReason::Length);
+    if let Some(early) = validate_request(
+        params.prompt_tokens,
+        params.max_tokens,
+        params.temperature,
+        is_cancelled,
+    ) {
+        return early;
     }
 
     model.clear_kv_cache();
 
-    let temperature = if params.temperature <= 0.0 {
-        None
-    } else {
-        Some(f64::from(params.temperature))
-    };
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(42, |d| d.as_nanos() as u64);
-    let mut logits_processor = LogitsProcessor::new(seed, temperature, None);
+    let mut logits_processor = build_logits_processor(seed, params.temperature);
 
     let prompt_len = params.prompt_tokens.len();
     let input = Tensor::new(params.prompt_tokens, params.device)
@@ -135,6 +151,13 @@ pub(crate) struct BatchedItemParams<'a> {
     pub on_token: &'a mut dyn FnMut(TokenEvent),
 }
 
+struct BatchSlot {
+    item_idx: usize,
+    processor: LogitsProcessor,
+    done: bool,
+    next_token: u32,
+}
+
 /// Run batched prefill + decode across multiple requests in a single `(B, seq_len)` forward pass
 /// per step.
 ///
@@ -154,85 +177,68 @@ pub(crate) fn run_batched_generation<M: CausalLm>(
         return Vec::new();
     }
 
+    let base_seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(42, |d| d.as_nanos() as u64);
+
     let mut results: Vec<Option<Result<FinishReason, EngineError>>> =
         (0..total).map(|_| None).collect();
-    let mut active_indices = Vec::with_capacity(total);
+    let mut slots: Vec<BatchSlot> = Vec::with_capacity(total);
 
     for (idx, item) in items.iter().enumerate() {
-        if !item.temperature.is_finite() {
-            results[idx] = Some(Err(EngineError::Inference(
-                "temperature must be a finite number".to_string(),
-            )));
-        } else if item.prompt_tokens.is_empty() {
-            results[idx] = Some(Err(EngineError::Tokenization(
-                "prompt tokenized to zero tokens".to_string(),
-            )));
-        } else if (item.is_cancelled)() {
-            results[idx] = Some(Ok(FinishReason::Cancelled));
-        } else if item.max_tokens == 0 {
-            results[idx] = Some(Ok(FinishReason::Length));
+        if let Some(early) = validate_request(
+            item.prompt_tokens,
+            item.max_tokens,
+            item.temperature,
+            item.is_cancelled,
+        ) {
+            results[idx] = Some(early);
         } else {
-            active_indices.push(idx);
+            let slot_seed = base_seed.wrapping_add(slots.len() as u64);
+            slots.push(BatchSlot {
+                item_idx: idx,
+                processor: build_logits_processor(slot_seed, item.temperature),
+                done: false,
+                next_token: pad_token_id,
+            });
         }
     }
 
-    if active_indices.is_empty() {
-        return results
-            .into_iter()
-            .map(|r| r.expect("all inactive items have results"))
-            .collect();
+    if slots.is_empty() {
+        return finish_results(results);
     }
 
-    let active_count = active_indices.len();
-    let max_prompt_len = active_indices
+    let active_count = slots.len();
+    let max_prompt_len = slots
         .iter()
-        .map(|&idx| items[idx].prompt_tokens.len())
+        .map(|s| items[s.item_idx].prompt_tokens.len())
         .max()
         .unwrap_or(0);
-    let max_steps = active_indices
+    let max_steps = slots
         .iter()
-        .map(|&idx| items[idx].max_tokens)
+        .map(|s| items[s.item_idx].max_tokens)
         .max()
         .unwrap_or(0);
 
     model.clear_kv_cache();
 
-    let base_seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(42, |d| d.as_nanos() as u64);
-    let mut processors: Vec<LogitsProcessor> = active_indices
-        .iter()
-        .enumerate()
-        .map(|(slot, &idx)| {
-            let temp = if items[idx].temperature <= 0.0 {
-                None
-            } else {
-                Some(f64::from(items[idx].temperature))
-            };
-            LogitsProcessor::new(base_seed.wrapping_add(slot as u64), temp, None)
-        })
-        .collect();
-
     let mut prefill_flat = Vec::with_capacity(active_count * max_prompt_len);
-    for &idx in &active_indices {
-        let prompt = items[idx].prompt_tokens;
+    for slot in &slots {
+        let prompt = items[slot.item_idx].prompt_tokens;
         let pad_len = max_prompt_len - prompt.len();
         prefill_flat.extend(std::iter::repeat_n(pad_token_id, pad_len));
         prefill_flat.extend_from_slice(prompt);
     }
 
     let fail_remaining = |results: &mut [Option<Result<FinishReason, EngineError>>],
-                          active_indices: &[usize],
-                          slot_done: &[bool],
+                          slots: &[BatchSlot],
                           msg: String| {
-        for (slot, &idx) in active_indices.iter().enumerate() {
-            if !slot_done[slot] && results[idx].is_none() {
-                results[idx] = Some(Err(EngineError::Inference(msg.clone())));
+        for slot in slots {
+            if !slot.done && results[slot.item_idx].is_none() {
+                results[slot.item_idx] = Some(Err(EngineError::Inference(msg.clone())));
             }
         }
     };
-
-    let mut slot_done = vec![false; active_count];
 
     let prefill_input = match Tensor::from_vec(prefill_flat, (active_count, max_prompt_len), device)
     {
@@ -240,8 +246,7 @@ pub(crate) fn run_batched_generation<M: CausalLm>(
         Err(e) => {
             fail_remaining(
                 &mut results,
-                &active_indices,
-                &slot_done,
+                &slots,
                 format!("failed to build batched prefill tensor: {e}"),
             );
             return finish_results(results);
@@ -251,37 +256,36 @@ pub(crate) fn run_batched_generation<M: CausalLm>(
     let prefill_logits = match model.forward(&prefill_input, 0) {
         Ok(t) => t,
         Err(e) => {
-            fail_remaining(&mut results, &active_indices, &slot_done, e.to_string());
+            fail_remaining(&mut results, &slots, e.to_string());
             return finish_results(results);
         }
     };
 
-    let mut next_tokens = vec![pad_token_id; active_count];
-    for slot in 0..active_count {
-        match sample_batch_slot(&mut processors[slot], &prefill_logits, slot) {
-            Ok(tok) => next_tokens[slot] = tok,
+    for (slot_idx, slot) in slots.iter_mut().enumerate() {
+        match sample_batch_slot(&mut slot.processor, &prefill_logits, slot_idx) {
+            Ok(tok) => slot.next_token = tok,
             Err(e) => {
-                results[active_indices[slot]] = Some(Err(e));
-                slot_done[slot] = true;
+                results[slot.item_idx] = Some(Err(e));
+                slot.done = true;
             }
         }
     }
 
     for step in 0..max_steps {
-        for slot in 0..active_count {
-            if slot_done[slot] {
+        for slot in &mut slots {
+            if slot.done {
                 continue;
             }
-            let idx = active_indices[slot];
+            let idx = slot.item_idx;
             let item = &mut items[idx];
 
             if (item.is_cancelled)() {
                 results[idx] = Some(Ok(FinishReason::Cancelled));
-                slot_done[slot] = true;
+                slot.done = true;
                 continue;
             }
 
-            let tok = next_tokens[slot];
+            let tok = slot.next_token;
             if stop_token_ids.contains(&tok) {
                 (item.on_token)(TokenEvent {
                     token_id: tok,
@@ -290,7 +294,7 @@ pub(crate) fn run_batched_generation<M: CausalLm>(
                     finish_reason: Some(FinishReason::Stop),
                 });
                 results[idx] = Some(Ok(FinishReason::Stop));
-                slot_done[slot] = true;
+                slot.done = true;
                 continue;
             }
 
@@ -299,7 +303,7 @@ pub(crate) fn run_batched_generation<M: CausalLm>(
                 Ok(opt) => opt.unwrap_or_default(),
                 Err(e) => {
                     results[idx] = Some(Err(e));
-                    slot_done[slot] = true;
+                    slot.done = true;
                     continue;
                 }
             };
@@ -317,25 +321,20 @@ pub(crate) fn run_batched_generation<M: CausalLm>(
 
             if is_last_allowed {
                 results[idx] = Some(Ok(FinishReason::Length));
-                slot_done[slot] = true;
+                slot.done = true;
             } else if (item.is_cancelled)() {
                 results[idx] = Some(Ok(FinishReason::Cancelled));
-                slot_done[slot] = true;
+                slot.done = true;
             }
         }
 
-        if slot_done.iter().all(|&done| done) || step + 1 == max_steps {
+        if slots.iter().all(|s| s.done) || step + 1 == max_steps {
             break;
         }
 
-        let decode_ids: Vec<u32> = (0..active_count)
-            .map(|slot| {
-                if slot_done[slot] {
-                    pad_token_id
-                } else {
-                    next_tokens[slot]
-                }
-            })
+        let decode_ids: Vec<u32> = slots
+            .iter()
+            .map(|s| if s.done { pad_token_id } else { s.next_token })
             .collect();
 
         let decode_input = match Tensor::from_vec(decode_ids, (active_count, 1), device) {
@@ -343,8 +342,7 @@ pub(crate) fn run_batched_generation<M: CausalLm>(
             Err(e) => {
                 fail_remaining(
                     &mut results,
-                    &active_indices,
-                    &slot_done,
+                    &slots,
                     format!("failed to build batched decode tensor: {e}"),
                 );
                 break;
@@ -354,20 +352,20 @@ pub(crate) fn run_batched_generation<M: CausalLm>(
         let decode_logits = match model.forward(&decode_input, max_prompt_len + step) {
             Ok(t) => t,
             Err(e) => {
-                fail_remaining(&mut results, &active_indices, &slot_done, e.to_string());
+                fail_remaining(&mut results, &slots, e.to_string());
                 break;
             }
         };
 
-        for slot in 0..active_count {
-            if slot_done[slot] {
+        for (slot_idx, slot) in slots.iter_mut().enumerate() {
+            if slot.done {
                 continue;
             }
-            match sample_batch_slot(&mut processors[slot], &decode_logits, slot) {
-                Ok(tok) => next_tokens[slot] = tok,
+            match sample_batch_slot(&mut slot.processor, &decode_logits, slot_idx) {
+                Ok(tok) => slot.next_token = tok,
                 Err(e) => {
-                    results[active_indices[slot]] = Some(Err(e));
-                    slot_done[slot] = true;
+                    results[slot.item_idx] = Some(Err(e));
+                    slot.done = true;
                 }
             }
         }

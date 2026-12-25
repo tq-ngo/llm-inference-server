@@ -152,7 +152,11 @@ impl SchedulerWorker {
         while batch.len() < max_batch_size {
             match rx.try_recv() {
                 Ok(scheduled) => {
-                    if let Some((_b, prepared)) = Self::prepare_request(scheduled, registry).await {
+                    if let Some((next_backend, prepared)) =
+                        Self::prepare_request(scheduled, registry).await
+                    {
+                        // Single-model registry guarantees all valid requests share one backend.
+                        debug_assert_eq!(next_backend.model_name(), backend.model_name());
                         batch.push(prepared);
                     }
                     continue;
@@ -167,7 +171,10 @@ impl SchedulerWorker {
 
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(scheduled)) => {
-                    if let Some((_b, prepared)) = Self::prepare_request(scheduled, registry).await {
+                    if let Some((next_backend, prepared)) =
+                        Self::prepare_request(scheduled, registry).await
+                    {
+                        debug_assert_eq!(next_backend.model_name(), backend.model_name());
                         batch.push(prepared);
                     }
                 }
