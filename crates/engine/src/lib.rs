@@ -1,5 +1,6 @@
-mod generate;
+mod continuous;
 mod qwen2;
+mod qwen2_model;
 
 pub use qwen2::{select_dtype, Qwen2Backend, QWEN2_PAD_TOKEN_ID, QWEN2_STOP_TOKEN_IDS};
 
@@ -52,6 +53,46 @@ pub struct BatchItem<'a> {
     pub on_token: &'a mut dyn FnMut(TokenEvent),
 }
 
+/// Opaque identifier for a sequence managed inside a [`ContinuousSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SequenceId(pub u64);
+
+/// Outcome of a single iteration step for one active sequence in a [`ContinuousSession`].
+#[derive(Debug)]
+pub enum StepOutput {
+    /// Emitted a token (which may also be final if `event.is_final` is true).
+    Token(TokenEvent),
+    /// Finished without emitting an additional token (e.g. `max_tokens == 0`).
+    Finished(FinishReason),
+    /// Sequence failed with an engine error and has been evicted from the session.
+    Error(EngineError),
+}
+
+/// Stateful, iteration-level inference session owning per-sequence KV caches,
+/// samplers, and UTF-8 decode streams.
+///
+/// Callers (`crates/scheduler`) admit requests, evict cancelled/completed sequences,
+/// and drive one iteration at a time via [`Self::step`] without touching tensors,
+/// KV caches, or tokenizers.
+pub trait ContinuousSession: Send {
+    /// Admit a new request into the session. Validates and prepares the sequence
+    /// so it will be prefilled on the next [`Self::step`] call.
+    fn add_request(&mut self, request: GenerationRequest) -> Result<SequenceId, EngineError>;
+
+    /// Immediately evict a sequence and free its KV cache (e.g. on client disconnect).
+    fn remove_sequence(&mut self, id: SequenceId);
+
+    /// Number of sequences currently active in this session.
+    fn active_count(&self) -> usize;
+
+    /// Advance all active sequences by one iteration:
+    /// - Already-prefilled sequences run a single batched decode forward pass.
+    /// - Newly admitted sequences are prefilled to produce their first token.
+    /// - Any sequence that finishes (EOS, `max_tokens`, or error) is evicted and
+    ///   its KV cache freed before returning.
+    fn step(&mut self) -> Vec<(SequenceId, StepOutput)>;
+}
+
 /// Core abstraction implemented by the `candle` Qwen2.5 backend (and test doubles).
 pub trait InferenceBackend: Send + Sync {
     fn model_name(&self) -> &str;
@@ -81,6 +122,14 @@ pub trait InferenceBackend: Send + Sync {
             .iter_mut()
             .map(|item| self.generate(item.request, item.is_cancelled, item.on_token))
             .collect()
+    }
+
+    /// Create a stateful session for continuous (iteration-level) batching, if supported.
+    ///
+    /// Returns `Ok(None)` by default so simple backends and test doubles do not need to
+    /// implement continuous batching.
+    fn create_session(&self) -> Result<Option<Box<dyn ContinuousSession>>, EngineError> {
+        Ok(None)
     }
 }
 

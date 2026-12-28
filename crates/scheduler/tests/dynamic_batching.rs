@@ -94,6 +94,7 @@ async fn batches_queued_requests_up_to_max_batch_size() {
         max_queue_size: 16,
         max_batch_size: 3,
         max_queue_delay_ms: 50,
+        ..Default::default()
     };
     let (handle, rx) = SchedulerHandle::new(&config);
 
@@ -141,6 +142,7 @@ async fn flushes_partial_batch_after_max_queue_delay_ms() {
         max_queue_size: 16,
         max_batch_size: 4,
         max_queue_delay_ms: 25,
+        ..Default::default()
     };
     let (handle, rx) = SchedulerHandle::new(&config);
     let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
@@ -174,6 +176,7 @@ async fn filters_precancelled_and_unknown_model_before_forming_batch() {
         max_queue_size: 16,
         max_batch_size: 2,
         max_queue_delay_ms: 50,
+        ..Default::default()
     };
     let (handle, rx) = SchedulerHandle::new(&config);
 
@@ -224,6 +227,7 @@ async fn forwards_panic_to_all_requests_in_batch() {
         max_queue_size: 16,
         max_batch_size: 2,
         max_queue_delay_ms: 50,
+        ..Default::default()
     };
     let (handle, rx) = SchedulerHandle::new(&config);
 

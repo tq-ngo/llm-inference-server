@@ -1,24 +1,26 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
-use candle_transformers::models::qwen2::{Config as Qwen2Config, ModelForCausalLM};
+use candle_transformers::models::qwen2::Config as Qwen2Config;
 use hf_hub::api::sync::ApiBuilder;
 use serde::Deserialize;
 use tokenizers::Tokenizer;
 use tracing::info;
 
-use crate::generate::{
-    run_batched_generation, run_generation, BatchedItemParams, CausalLm, GenerateParams,
+use crate::continuous::{run_batch_on_session, StepModel, StepSession, TokenCodec};
+use crate::qwen2_model::{Qwen2Model, SequenceKvCache};
+use crate::{
+    BatchItem, ContinuousSession, EngineError, FinishReason, GenerationRequest, InferenceBackend,
+    TokenEvent,
 };
-use crate::{BatchItem, EngineError, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
 
 /// Stop token IDs for Qwen2.5 (`<|im_end|>` and `<|endoftext|>`).
 pub const QWEN2_STOP_TOKEN_IDS: [u32; 2] = [151_645, 151_643];
 
-/// Pad token ID for Qwen2.5 (`<|endoftext|>`), used to left-pad mixed-length prompts in a batch.
+/// Pad token ID for Qwen2.5 (`<|endoftext|>`), retained for public API compatibility.
 pub const QWEN2_PAD_TOKEN_ID: u32 = 151_643;
 
 /// Select the compute dtype for a target device.
@@ -35,14 +37,73 @@ pub fn select_dtype(device: &Device) -> DType {
     }
 }
 
-impl CausalLm for ModelForCausalLM {
-    fn clear_kv_cache(&mut self) {
-        ModelForCausalLM::clear_kv_cache(self);
+struct Qwen2StepModel {
+    model: Arc<Qwen2Model>,
+    device: Device,
+}
+
+impl StepModel for Qwen2StepModel {
+    type KvCache = SequenceKvCache;
+
+    fn new_kv_cache(&self) -> Self::KvCache {
+        self.model.new_kv_cache()
     }
 
-    fn forward(&mut self, input_ids: &Tensor, seqlen_offset: usize) -> Result<Tensor, EngineError> {
-        ModelForCausalLM::forward(self, input_ids, seqlen_offset)
-            .map_err(|e| EngineError::Inference(format!("qwen2 forward pass failed: {e}")))
+    fn prefill(
+        &self,
+        prompt_tokens: &[u32],
+        cache: &mut Self::KvCache,
+    ) -> Result<Tensor, EngineError> {
+        let input = Tensor::new(prompt_tokens, &self.device)
+            .and_then(|t| t.unsqueeze(0))
+            .map_err(|e| EngineError::Inference(format!("failed to build prefill tensor: {e}")))?;
+        self.model
+            .forward_prefill(&input, cache)
+            .map_err(|e| EngineError::Inference(format!("qwen2 prefill failed: {e}")))
+    }
+
+    fn decode_batch(
+        &self,
+        token_ids: &[u32],
+        caches: &mut [&mut Self::KvCache],
+    ) -> Result<Tensor, EngineError> {
+        let input = Tensor::from_vec(token_ids.to_vec(), (token_ids.len(), 1), &self.device)
+            .map_err(|e| EngineError::Inference(format!("failed to build decode tensor: {e}")))?;
+        self.model
+            .forward_decode_batch(&input, caches)
+            .map_err(|e| EngineError::Inference(format!("qwen2 batched decode failed: {e}")))
+    }
+}
+
+struct TokenizerCodec {
+    tokenizer: Arc<Tokenizer>,
+}
+
+impl TokenCodec for TokenizerCodec {
+    fn encode(&self, prompt: &str) -> Result<Vec<u32>, EngineError> {
+        let encoding = self
+            .tokenizer
+            .encode(prompt, true)
+            .map_err(|e| EngineError::Tokenization(e.to_string()))?;
+        Ok(encoding.get_ids().to_vec())
+    }
+
+    fn step_decode(
+        &self,
+        token_id: u32,
+        ids: &mut Vec<u32>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+    ) -> Result<Option<String>, EngineError> {
+        tokenizers::tokenizer::step_decode_stream(
+            &self.tokenizer,
+            token_id,
+            true,
+            ids,
+            prefix,
+            prefix_index,
+        )
+        .map_err(|e| EngineError::Tokenization(e.to_string()))
     }
 }
 
@@ -146,8 +207,8 @@ fn download_hf_files(model_id: &str) -> Result<ModelFiles, EngineError> {
 pub struct Qwen2Backend {
     model_name: String,
     device: Device,
-    tokenizer: Tokenizer,
-    model: Mutex<ModelForCausalLM>,
+    tokenizer: Arc<Tokenizer>,
+    model: Arc<Qwen2Model>,
 }
 
 impl Qwen2Backend {
@@ -202,7 +263,7 @@ impl Qwen2Backend {
             })?
         };
 
-        let model = ModelForCausalLM::new(&config, vb)
+        let model = Qwen2Model::new(&config, vb)
             .map_err(|e| EngineError::Inference(format!("failed to build Qwen2 model: {e}")))?;
 
         info!(
@@ -216,9 +277,22 @@ impl Qwen2Backend {
         Ok(Self {
             model_name,
             device,
-            tokenizer,
-            model: Mutex::new(model),
+            tokenizer: Arc::new(tokenizer),
+            model: Arc::new(model),
         })
+    }
+
+    fn new_step_session(&self) -> StepSession<Qwen2StepModel, TokenizerCodec> {
+        StepSession::new(
+            Qwen2StepModel {
+                model: Arc::clone(&self.model),
+                device: self.device.clone(),
+            },
+            TokenizerCodec {
+                tokenizer: Arc::clone(&self.tokenizer),
+            },
+            QWEN2_STOP_TOKEN_IDS.to_vec(),
+        )
     }
 }
 
@@ -247,145 +321,28 @@ impl InferenceBackend for Qwen2Backend {
         is_cancelled: &(dyn Fn() -> bool + Sync),
         on_token: &mut dyn FnMut(TokenEvent),
     ) -> Result<FinishReason, EngineError> {
-        if is_cancelled() {
-            return Ok(FinishReason::Cancelled);
-        }
-
-        let prompt_tokens = self.encode(&request.prompt)?;
-        let mut model = self
-            .model
-            .lock()
-            .map_err(|_| EngineError::Inference("model mutex poisoned".to_string()))?;
-
-        let mut decode_stream = self.tokenizer.decode_stream(true);
-        let params = GenerateParams {
-            prompt_tokens: &prompt_tokens,
-            max_tokens: request.max_tokens,
-            temperature: request.temperature,
-            stop_token_ids: &QWEN2_STOP_TOKEN_IDS,
-            device: &self.device,
-        };
-
-        run_generation(
-            &mut *model,
-            &params,
+        let mut session = self.new_step_session();
+        let mut batch = [BatchItem {
+            request,
             is_cancelled,
-            &mut |token_id| {
-                decode_stream
-                    .step(token_id)
-                    .map_err(|e| EngineError::Tokenization(e.to_string()))
-            },
             on_token,
-        )
+        }];
+        run_batch_on_session(&mut session, &mut batch)
+            .into_iter()
+            .next()
+            .expect("single-item batch returns one result")
     }
 
     fn generate_batch(&self, batch: &mut [BatchItem<'_>]) -> Vec<Result<FinishReason, EngineError>> {
         if batch.is_empty() {
             return Vec::new();
         }
-        if batch.len() == 1 {
-            let item = &mut batch[0];
-            return vec![self.generate(item.request, item.is_cancelled, item.on_token)];
-        }
+        let mut session = self.new_step_session();
+        run_batch_on_session(&mut session, batch)
+    }
 
-        let mut results: Vec<Option<Result<FinishReason, EngineError>>> =
-            (0..batch.len()).map(|_| None).collect();
-        let mut encoded_prompts: Vec<Vec<u32>> = Vec::with_capacity(batch.len());
-
-        for (idx, item) in batch.iter().enumerate() {
-            if (item.is_cancelled)() {
-                results[idx] = Some(Ok(FinishReason::Cancelled));
-                encoded_prompts.push(Vec::new());
-                continue;
-            }
-            match self.encode(&item.request.prompt) {
-                Ok(tokens) => encoded_prompts.push(tokens),
-                Err(err) => {
-                    results[idx] = Some(Err(err));
-                    encoded_prompts.push(Vec::new());
-                }
-            }
-        }
-
-        let valid_indices: Vec<usize> = results
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, res)| res.is_none().then_some(idx))
-            .collect();
-
-        if valid_indices.is_empty() {
-            return results
-                .into_iter()
-                .map(|r| r.expect("all items already resolved"))
-                .collect();
-        }
-
-        let mut model = match self.model.lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                for idx in valid_indices {
-                    results[idx] = Some(Err(EngineError::Inference(
-                        "model mutex poisoned".to_string(),
-                    )));
-                }
-                return results
-                    .into_iter()
-                    .map(|r| r.expect("all items resolved"))
-                    .collect();
-            }
-        };
-
-        type DecodeFn<'a> = Box<dyn FnMut(u32) -> Result<Option<String>, EngineError> + 'a>;
-        let mut decode_closures: Vec<DecodeFn<'_>> = valid_indices
-            .iter()
-            .map(|_| {
-                let mut stream = self.tokenizer.decode_stream(true);
-                Box::new(move |token_id: u32| {
-                    stream
-                        .step(token_id)
-                        .map_err(|e| EngineError::Tokenization(e.to_string()))
-                }) as DecodeFn<'_>
-            })
-            .collect();
-
-        let mut valid_set = vec![false; batch.len()];
-        for &idx in &valid_indices {
-            valid_set[idx] = true;
-        }
-
-        let mut batched_items = Vec::with_capacity(valid_indices.len());
-        let mut decode_iter = decode_closures.iter_mut();
-        for (idx, item) in batch.iter_mut().enumerate() {
-            if !valid_set[idx] {
-                continue;
-            }
-            let decode_fn = decode_iter.next().expect("aligned decode closure");
-            batched_items.push(BatchedItemParams {
-                prompt_tokens: &encoded_prompts[idx],
-                max_tokens: item.request.max_tokens,
-                temperature: item.request.temperature,
-                is_cancelled: item.is_cancelled,
-                decode_next: decode_fn.as_mut(),
-                on_token: item.on_token,
-            });
-        }
-
-        let batch_results = run_batched_generation(
-            &mut *model,
-            &mut batched_items,
-            &QWEN2_STOP_TOKEN_IDS,
-            QWEN2_PAD_TOKEN_ID,
-            &self.device,
-        );
-
-        for (idx, res) in valid_indices.into_iter().zip(batch_results) {
-            results[idx] = Some(res);
-        }
-
-        results
-            .into_iter()
-            .map(|r| r.expect("all batch items have results"))
-            .collect()
+    fn create_session(&self) -> Result<Option<Box<dyn ContinuousSession>>, EngineError> {
+        Ok(Some(Box::new(self.new_step_session())))
     }
 }
 

@@ -1,7 +1,11 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use engine::{BatchItem, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
+use engine::{
+    BatchItem, ContinuousSession, EngineError, FinishReason, GenerationRequest, InferenceBackend,
+    SequenceId, StepOutput, TokenEvent,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -30,6 +34,40 @@ struct PreparedRequest {
     cancel: CancellationToken,
     token_tx: mpsc::Sender<Result<TokenEvent, SchedulerError>>,
     submitted_at: Instant,
+}
+
+struct ActiveContinuousRequest {
+    request_id: String,
+    cancel: CancellationToken,
+    token_tx: mpsc::Sender<Result<TokenEvent, SchedulerError>>,
+    submitted_at: Instant,
+    last_token_at: Option<Instant>,
+    _active_guard: ActiveBatchGuard,
+}
+
+fn record_token_metrics(
+    event: &TokenEvent,
+    submitted_at: Instant,
+    last_token_at: &mut Option<Instant>,
+) {
+    let is_stop_sentinel = event.is_final
+        && event.text.is_empty()
+        && event.finish_reason == Some(FinishReason::Stop);
+    if !is_stop_sentinel {
+        let now = Instant::now();
+        match *last_token_at {
+            None => {
+                metrics::histogram!("llm_ttft_seconds")
+                    .record(now.duration_since(submitted_at).as_secs_f64());
+            }
+            Some(prev) => {
+                metrics::histogram!("llm_itl_seconds")
+                    .record(now.duration_since(prev).as_secs_f64());
+            }
+        }
+        *last_token_at = Some(now);
+        metrics::counter!("llm_tokens_generated_total").increment(1);
+    }
 }
 
 /// Background worker that consumes queued requests (in FIFO or dynamic-batching mode) and
@@ -71,15 +109,230 @@ impl SchedulerWorker {
 
         let max_batch_size = config.max_batch_size.max(1);
         let max_queue_delay = Duration::from_millis(config.max_queue_delay_ms);
+        let continuous_batching = config.continuous_batching;
 
         tokio::spawn(async move {
-            while let Some((backend, batch)) =
-                Self::collect_batch(&mut rx, &registry, max_batch_size, max_queue_delay).await
-            {
-                Self::process_batch(backend, batch).await;
+            if continuous_batching {
+                Self::run_continuous_loop(&mut rx, &registry, max_batch_size).await;
+            } else {
+                while let Some((backend, batch)) =
+                    Self::collect_batch(&mut rx, &registry, max_batch_size, max_queue_delay).await
+                {
+                    Self::process_batch(backend, batch).await;
+                }
             }
             tracing::info!("scheduler worker drained and exited");
         })
+    }
+
+    async fn admit_continuous_request(
+        backend: Arc<dyn InferenceBackend>,
+        prepared: PreparedRequest,
+        session: &mut Option<Box<dyn ContinuousSession>>,
+        active: &mut HashMap<SequenceId, ActiveContinuousRequest>,
+    ) {
+        if session.is_none() {
+            match backend.create_session() {
+                Ok(Some(sess)) => *session = Some(sess),
+                Ok(None) => {
+                    let _ = prepared
+                        .token_tx
+                        .send(Err(SchedulerError::Engine(EngineError::Inference(
+                            "backend does not support continuous batching".to_string(),
+                        ))))
+                        .await;
+                    return;
+                }
+                Err(err) => {
+                    let _ = prepared
+                        .token_tx
+                        .send(Err(SchedulerError::Engine(err)))
+                        .await;
+                    return;
+                }
+            }
+        }
+
+        let request_id = prepared.request.request_id.clone();
+        match session
+            .as_mut()
+            .expect("session initialized")
+            .add_request(prepared.request)
+        {
+            Ok(seq_id) => {
+                active.insert(
+                    seq_id,
+                    ActiveContinuousRequest {
+                        request_id,
+                        cancel: prepared.cancel,
+                        token_tx: prepared.token_tx,
+                        submitted_at: prepared.submitted_at,
+                        last_token_at: None,
+                        _active_guard: ActiveBatchGuard::new(1),
+                    },
+                );
+            }
+            Err(err) => {
+                let _ = prepared
+                    .token_tx
+                    .send(Err(SchedulerError::Engine(err)))
+                    .await;
+            }
+        }
+    }
+
+    async fn run_continuous_loop(
+        rx: &mut mpsc::Receiver<ScheduledRequest>,
+        registry: &ModelRegistry,
+        max_batch_size: usize,
+    ) {
+        let mut session: Option<Box<dyn ContinuousSession>> = None;
+        let mut active: HashMap<SequenceId, ActiveContinuousRequest> =
+            HashMap::with_capacity(max_batch_size);
+        let mut queue_closed = false;
+
+        loop {
+            // 1. Evict any cancelled or disconnected active sequences before the next step.
+            let cancelled: Vec<SequenceId> = active
+                .iter()
+                .filter_map(|(&seq_id, req)| {
+                    (req.cancel.is_cancelled() || req.token_tx.is_closed()).then_some(seq_id)
+                })
+                .collect();
+            for seq_id in cancelled {
+                if let Some(req) = active.remove(&seq_id) {
+                    req.cancel.cancel();
+                }
+                if let Some(sess) = session.as_mut() {
+                    sess.remove_sequence(seq_id);
+                }
+            }
+
+            // 2. If idle, wait asynchronously for the next request (or exit when drained).
+            if active.is_empty() {
+                if queue_closed {
+                    break;
+                }
+                match rx.recv().await {
+                    Some(scheduled) => {
+                        if let Some((backend, prepared)) =
+                            Self::prepare_request(scheduled, registry).await
+                        {
+                            Self::admit_continuous_request(
+                                backend,
+                                prepared,
+                                &mut session,
+                                &mut active,
+                            )
+                            .await;
+                        }
+                    }
+                    None => break,
+                }
+            }
+
+            // 3. Admit any ready queued requests up to `max_batch_size` without blocking.
+            while active.len() < max_batch_size && !queue_closed {
+                match rx.try_recv() {
+                    Ok(scheduled) => {
+                        if let Some((backend, prepared)) =
+                            Self::prepare_request(scheduled, registry).await
+                        {
+                            Self::admit_continuous_request(
+                                backend,
+                                prepared,
+                                &mut session,
+                                &mut active,
+                            )
+                            .await;
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        queue_closed = true;
+                        break;
+                    }
+                }
+            }
+
+            if active.is_empty() {
+                continue;
+            }
+
+            // 4. Advance all active sequences by one iteration on the blocking thread pool.
+            metrics::histogram!("llm_batch_size").record(active.len() as f64);
+            let mut step_session = session.take().expect("active sequences imply session");
+            let join_result = tokio::task::spawn_blocking(move || {
+                let outputs = step_session.step();
+                (step_session, outputs)
+            })
+            .await;
+
+            match join_result {
+                Ok((returned_session, outputs)) => {
+                    session = Some(returned_session);
+                    for (seq_id, output) in outputs {
+                        let Some(req) = active.get_mut(&seq_id) else {
+                            continue;
+                        };
+
+                        if req.cancel.is_cancelled() || req.token_tx.is_closed() {
+                            req.cancel.cancel();
+                            active.remove(&seq_id);
+                            if let Some(sess) = session.as_mut() {
+                                sess.remove_sequence(seq_id);
+                            }
+                            continue;
+                        }
+
+                        match output {
+                            StepOutput::Token(event) => {
+                                record_token_metrics(
+                                    &event,
+                                    req.submitted_at,
+                                    &mut req.last_token_at,
+                                );
+                                let is_final = event.is_final;
+                                let send_failed = req.token_tx.send(Ok(event)).await.is_err();
+                                if send_failed {
+                                    req.cancel.cancel();
+                                    active.remove(&seq_id);
+                                    if let Some(sess) = session.as_mut() {
+                                        sess.remove_sequence(seq_id);
+                                    }
+                                } else if is_final {
+                                    active.remove(&seq_id);
+                                }
+                            }
+                            StepOutput::Finished(_) => {
+                                active.remove(&seq_id);
+                            }
+                            StepOutput::Error(err) => {
+                                let _ = req.token_tx.send(Err(SchedulerError::Engine(err))).await;
+                                active.remove(&seq_id);
+                            }
+                        }
+                    }
+                }
+                Err(join_err) => {
+                    // Session was lost to the panic; notify all active callers and leave
+                    // `session = None` so subsequent requests initialize a fresh session.
+                    for (_, req) in active.drain() {
+                        tracing::error!(
+                            request_id = %req.request_id,
+                            error = %join_err,
+                            "continuous inference step task failed"
+                        );
+                        let _ = req
+                            .token_tx
+                            .send(Err(SchedulerError::Engine(EngineError::Inference(
+                                format!("inference worker panicked: {join_err}"),
+                            ))))
+                            .await;
+                    }
+                }
+            }
+        }
     }
 
     async fn prepare_request(
@@ -220,24 +473,7 @@ impl SchedulerWorker {
                     let submitted_at = item.submitted_at;
                     let mut last_token_at: Option<Instant> = None;
                     move |event: TokenEvent| {
-                        let is_stop_sentinel = event.is_final
-                            && event.text.is_empty()
-                            && event.finish_reason == Some(FinishReason::Stop);
-                        if !is_stop_sentinel {
-                            let now = Instant::now();
-                            match last_token_at {
-                                None => {
-                                    metrics::histogram!("llm_ttft_seconds")
-                                        .record(now.duration_since(submitted_at).as_secs_f64());
-                                }
-                                Some(prev) => {
-                                    metrics::histogram!("llm_itl_seconds")
-                                        .record(now.duration_since(prev).as_secs_f64());
-                                }
-                            }
-                            last_token_at = Some(now);
-                            metrics::counter!("llm_tokens_generated_total").increment(1);
-                        }
+                        record_token_metrics(&event, submitted_at, &mut last_token_at);
 
                         if tx.blocking_send(Ok(event)).is_err() {
                             cancel.cancel();

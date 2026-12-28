@@ -18,6 +18,9 @@ pub struct SchedulerConfig {
     pub max_batch_size: usize,
     /// Dynamic batching wait window before dispatching a partial batch (ms).
     pub max_queue_delay_ms: u64,
+    /// Enable continuous (iteration-level) batching so finished requests exit
+    /// and waiting requests enter between every decode step.
+    pub continuous_batching: bool,
 }
 
 impl Default for SchedulerConfig {
@@ -26,6 +29,7 @@ impl Default for SchedulerConfig {
             max_queue_size: 64,
             max_batch_size: 8,
             max_queue_delay_ms: 25,
+            continuous_batching: false,
         }
     }
 }

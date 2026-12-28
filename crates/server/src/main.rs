@@ -41,6 +41,11 @@ struct Args {
     /// Maximum wait window (ms) before dispatching a partial dynamic batch
     #[arg(long, default_value_t = 25)]
     max_queue_delay_ms: u64,
+
+    /// Enable continuous (iteration-level) batching so finished requests exit
+    /// and waiting requests enter between every decode step
+    #[arg(long, default_value_t = false)]
+    continuous_batching: bool,
 }
 
 #[tokio::main]
@@ -61,6 +66,7 @@ async fn main() -> anyhow::Result<()> {
         max_queue_size = args.max_queue_size,
         max_batch_size = args.max_batch_size,
         max_queue_delay_ms = args.max_queue_delay_ms,
+        continuous_batching = args.continuous_batching,
         device = ?device,
         "loading model"
     );
@@ -78,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
         max_queue_size: args.max_queue_size,
         max_batch_size: args.max_batch_size,
         max_queue_delay_ms: args.max_queue_delay_ms,
+        continuous_batching: args.continuous_batching,
     };
     let (scheduler, rx) = SchedulerHandle::new(&scheduler_config);
     let worker_handle =
