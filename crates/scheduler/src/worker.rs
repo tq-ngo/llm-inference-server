@@ -181,6 +181,19 @@ impl SchedulerWorker {
         }
     }
 
+    fn evict_continuous_sequence(
+        seq_id: SequenceId,
+        active: &mut HashMap<SequenceId, ActiveContinuousRequest>,
+        session: &mut Option<Box<dyn ContinuousSession>>,
+    ) {
+        if let Some(req) = active.remove(&seq_id) {
+            req.cancel.cancel();
+        }
+        if let Some(sess) = session.as_mut() {
+            sess.remove_sequence(seq_id);
+        }
+    }
+
     async fn run_continuous_loop(
         rx: &mut mpsc::Receiver<ScheduledRequest>,
         registry: &ModelRegistry,
@@ -200,12 +213,7 @@ impl SchedulerWorker {
                 })
                 .collect();
             for seq_id in cancelled {
-                if let Some(req) = active.remove(&seq_id) {
-                    req.cancel.cancel();
-                }
-                if let Some(sess) = session.as_mut() {
-                    sess.remove_sequence(seq_id);
-                }
+                Self::evict_continuous_sequence(seq_id, &mut active, &mut session);
             }
 
             // 2. If idle, wait asynchronously for the next request (or exit when drained).
@@ -277,11 +285,7 @@ impl SchedulerWorker {
                         };
 
                         if req.cancel.is_cancelled() || req.token_tx.is_closed() {
-                            req.cancel.cancel();
-                            active.remove(&seq_id);
-                            if let Some(sess) = session.as_mut() {
-                                sess.remove_sequence(seq_id);
-                            }
+                            Self::evict_continuous_sequence(seq_id, &mut active, &mut session);
                             continue;
                         }
 
@@ -295,11 +299,11 @@ impl SchedulerWorker {
                                 let is_final = event.is_final;
                                 let send_failed = req.token_tx.send(Ok(event)).await.is_err();
                                 if send_failed {
-                                    req.cancel.cancel();
-                                    active.remove(&seq_id);
-                                    if let Some(sess) = session.as_mut() {
-                                        sess.remove_sequence(seq_id);
-                                    }
+                                    Self::evict_continuous_sequence(
+                                        seq_id,
+                                        &mut active,
+                                        &mut session,
+                                    );
                                 } else if is_final {
                                     active.remove(&seq_id);
                                 }

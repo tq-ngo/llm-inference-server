@@ -31,6 +31,14 @@ pub(crate) trait StepModel: Send {
     ) -> Result<Tensor, EngineError>;
 }
 
+/// Owned incremental UTF-8 decode buffer for a single active sequence.
+#[derive(Default)]
+pub(crate) struct DecodeStreamState {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) prefix: String,
+    pub(crate) prefix_index: usize,
+}
+
 /// Internal seam for encoding prompts and streaming UTF-8 token decoding.
 pub(crate) trait TokenCodec: Send {
     fn encode(&self, prompt: &str) -> Result<Vec<u32>, EngineError>;
@@ -38,9 +46,7 @@ pub(crate) trait TokenCodec: Send {
     fn step_decode(
         &self,
         token_id: u32,
-        ids: &mut Vec<u32>,
-        prefix: &mut String,
-        prefix_index: &mut usize,
+        state: &mut DecodeStreamState,
     ) -> Result<Option<String>, EngineError>;
 }
 
@@ -55,9 +61,7 @@ struct ActiveSequence<K> {
     processor: LogitsProcessor,
     max_tokens: usize,
     emitted_tokens: usize,
-    decode_ids: Vec<u32>,
-    decode_prefix: String,
-    decode_prefix_index: usize,
+    decode_state: DecodeStreamState,
 }
 
 pub(crate) struct StepSession<M: StepModel, C: TokenCodec> {
@@ -120,12 +124,7 @@ impl<M: StepModel, C: TokenCodec> StepSession<M, C> {
             );
         }
 
-        let text = match codec.step_decode(
-            token_id,
-            &mut seq.decode_ids,
-            &mut seq.decode_prefix,
-            &mut seq.decode_prefix_index,
-        ) {
+        let text = match codec.step_decode(token_id, &mut seq.decode_state) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(err) => return (StepOutput::Error(err), true),
         };
@@ -148,6 +147,19 @@ impl<M: StepModel, C: TokenCodec> StepSession<M, C> {
             };
         }
         (StepOutput::Token(event), is_final)
+    }
+
+    fn sample_and_emit(
+        codec: &C,
+        stop_token_ids: &[u32],
+        seq: &mut ActiveSequence<M::KvCache>,
+        logits: &Tensor,
+        row: usize,
+    ) -> (StepOutput, bool) {
+        match Self::sample_row(&mut seq.processor, logits, row) {
+            Ok(tok) => Self::handle_sampled_token(codec, stop_token_ids, seq, tok),
+            Err(err) => (StepOutput::Error(err), true),
+        }
     }
 }
 
@@ -182,9 +194,7 @@ impl<M: StepModel, C: TokenCodec> ContinuousSession for StepSession<M, C> {
                 processor: Self::build_logits_processor(seed, request.temperature),
                 max_tokens: request.max_tokens,
                 emitted_tokens: 0,
-                decode_ids: Vec::new(),
-                decode_prefix: String::new(),
-                decode_prefix_index: 0,
+                decode_state: DecodeStreamState::default(),
             },
         );
         Ok(id)
@@ -242,23 +252,16 @@ impl<M: StepModel, C: TokenCodec> ContinuousSession for StepSession<M, C> {
                             .sequences
                             .get_mut(&id)
                             .expect("decode sequence present");
-                        match Self::sample_row(&mut seq.processor, &logits, row) {
-                            Ok(tok) => {
-                                let (out, done) = Self::handle_sampled_token(
-                                    &self.codec,
-                                    &self.stop_token_ids,
-                                    seq,
-                                    tok,
-                                );
-                                outputs.push((id, out));
-                                if done {
-                                    to_remove.push(id);
-                                }
-                            }
-                            Err(err) => {
-                                outputs.push((id, StepOutput::Error(err)));
-                                to_remove.push(id);
-                            }
+                        let (out, done) = Self::sample_and_emit(
+                            &self.codec,
+                            &self.stop_token_ids,
+                            seq,
+                            &logits,
+                            row,
+                        );
+                        outputs.push((id, out));
+                        if done {
+                            to_remove.push(id);
                         }
                     }
                 }
@@ -285,24 +288,19 @@ impl<M: StepModel, C: TokenCodec> ContinuousSession for StepSession<M, C> {
             };
 
             match self.model.prefill(&prompt_tokens, &mut seq.cache) {
-                Ok(logits) => match Self::sample_row(&mut seq.processor, &logits, 0) {
-                    Ok(tok) => {
-                        let (out, done) = Self::handle_sampled_token(
-                            &self.codec,
-                            &self.stop_token_ids,
-                            seq,
-                            tok,
-                        );
-                        outputs.push((id, out));
-                        if done {
-                            to_remove.push(id);
-                        }
-                    }
-                    Err(err) => {
-                        outputs.push((id, StepOutput::Error(err)));
+                Ok(logits) => {
+                    let (out, done) = Self::sample_and_emit(
+                        &self.codec,
+                        &self.stop_token_ids,
+                        seq,
+                        &logits,
+                        0,
+                    );
+                    outputs.push((id, out));
+                    if done {
                         to_remove.push(id);
                     }
-                },
+                }
                 Err(err) => {
                     outputs.push((id, StepOutput::Error(err)));
                     to_remove.push(id);
@@ -444,9 +442,7 @@ mod tests {
         fn step_decode(
             &self,
             token_id: u32,
-            _ids: &mut Vec<u32>,
-            _prefix: &mut String,
-            _prefix_index: &mut usize,
+            _state: &mut DecodeStreamState,
         ) -> Result<Option<String>, EngineError> {
             if token_id == 10 {
                 Ok(None) // simulate buffered multibyte UTF-8 first byte

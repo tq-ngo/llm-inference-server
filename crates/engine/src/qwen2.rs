@@ -10,7 +10,9 @@ use serde::Deserialize;
 use tokenizers::Tokenizer;
 use tracing::info;
 
-use crate::continuous::{run_batch_on_session, StepModel, StepSession, TokenCodec};
+use crate::continuous::{
+    run_batch_on_session, DecodeStreamState, StepModel, StepSession, TokenCodec,
+};
 use crate::qwen2_model::{Qwen2Model, SequenceKvCache};
 use crate::{
     BatchItem, ContinuousSession, EngineError, FinishReason, GenerationRequest, InferenceBackend,
@@ -91,17 +93,15 @@ impl TokenCodec for TokenizerCodec {
     fn step_decode(
         &self,
         token_id: u32,
-        ids: &mut Vec<u32>,
-        prefix: &mut String,
-        prefix_index: &mut usize,
+        state: &mut DecodeStreamState,
     ) -> Result<Option<String>, EngineError> {
         tokenizers::tokenizer::step_decode_stream(
             &self.tokenizer,
             token_id,
             true,
-            ids,
-            prefix,
-            prefix_index,
+            &mut state.ids,
+            &mut state.prefix,
+            &mut state.prefix_index,
         )
         .map_err(|e| EngineError::Tokenization(e.to_string()))
     }

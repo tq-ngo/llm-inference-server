@@ -162,13 +162,7 @@ impl Attention {
         attn_weights.matmul(&v)
     }
 
-    fn forward_prefill(
-        &self,
-        xs: &Tensor,
-        attention_mask: Option<&Tensor>,
-        cache_slot: &mut Option<(Tensor, Tensor)>,
-        seqlen_offset: usize,
-    ) -> Result<Tensor> {
+    fn project_qkv(&self, xs: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
         let (b_sz, q_len, _) = xs.dims3()?;
         let q = self
             .q_proj
@@ -185,6 +179,18 @@ impl Attention {
             .forward(xs)?
             .reshape((b_sz, q_len, self.num_kv_heads, self.head_dim))?
             .transpose(1, 2)?;
+        Ok((q, k, v))
+    }
+
+    fn forward_prefill(
+        &self,
+        xs: &Tensor,
+        attention_mask: Option<&Tensor>,
+        cache_slot: &mut Option<(Tensor, Tensor)>,
+        seqlen_offset: usize,
+    ) -> Result<Tensor> {
+        let (b_sz, q_len, _) = xs.dims3()?;
+        let (q, k, v) = self.project_qkv(xs)?;
 
         let (q, k) = self.rotary_emb.apply_rotary_emb_qkv(&q, &k, seqlen_offset)?;
 
@@ -212,21 +218,7 @@ impl Attention {
         debug_assert_eq!(b_sz, caches.len());
 
         // Batched Q/K/V projections across all active sequences in a single GEMM each.
-        let q_all = self
-            .q_proj
-            .forward(xs)?
-            .reshape((b_sz, 1, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let k_all = self
-            .k_proj
-            .forward(xs)?
-            .reshape((b_sz, 1, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let v_all = self
-            .v_proj
-            .forward(xs)?
-            .reshape((b_sz, 1, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
+        let (q_all, k_all, v_all) = self.project_qkv(xs)?;
 
         let mut per_seq_outputs = Vec::with_capacity(b_sz);
         for (i, cache) in caches.iter_mut().enumerate() {
@@ -331,6 +323,7 @@ pub(crate) struct Qwen2Model {
     layers: Vec<DecoderLayer>,
     norm: RmsNorm,
     lm_head: Linear,
+    use_sliding_window: bool,
     sliding_window: usize,
     device: Device,
     dtype: DType,
@@ -347,16 +340,17 @@ impl Qwen2Model {
             layers.push(DecoderLayer::new(rotary_emb.clone(), cfg, vb_l.pp(layer_idx))?);
         }
         let norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb_m.pp("norm"))?;
-        let lm_head = if vb.contains_tensor("lm_head.weight") {
-            linear_no_bias(cfg.hidden_size, cfg.vocab_size, vb.pp("lm_head"))?
-        } else {
+        let lm_head = if cfg.tie_word_embeddings {
             Linear::new(embed_tokens.embeddings().clone(), None)
+        } else {
+            linear_no_bias(cfg.hidden_size, cfg.vocab_size, vb.pp("lm_head"))?
         };
         Ok(Self {
             embed_tokens,
             layers,
             norm,
             lm_head,
+            use_sliding_window: cfg.use_sliding_window,
             sliding_window: cfg.sliding_window,
             device: vb.device().clone(),
             dtype: vb.dtype(),
@@ -376,7 +370,7 @@ impl Qwen2Model {
         let mask: Vec<_> = (0..tgt_len)
             .flat_map(|i| {
                 (0..tgt_len).map(move |j| {
-                    if i < j || j + self.sliding_window < i {
+                    if i < j || (self.use_sliding_window && j + self.sliding_window < i) {
                         f32::NEG_INFINITY
                     } else {
                         0.
@@ -384,15 +378,15 @@ impl Qwen2Model {
                 })
             })
             .collect();
-        let mask = Tensor::from_slice(&mask, (tgt_len, tgt_len), &self.device)?;
+        let mask = Tensor::from_slice(&mask, (tgt_len, tgt_len), &self.device)?
+            .to_dtype(self.dtype)?;
         let mask = if seqlen_offset > 0 {
             let mask0 = Tensor::zeros((tgt_len, seqlen_offset), self.dtype, &self.device)?;
             Tensor::cat(&[&mask0, &mask], D::Minus1)?
         } else {
             mask
         };
-        mask.expand((b_size, 1, tgt_len, tgt_len + seqlen_offset))?
-            .to_dtype(self.dtype)
+        mask.expand((b_size, 1, tgt_len, tgt_len + seqlen_offset))
     }
 
     /// Run prefill for a single sequence of shape `(1, prompt_len)`.

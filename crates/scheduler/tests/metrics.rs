@@ -1,6 +1,10 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use engine::{EngineError, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
+use engine::{
+    ContinuousSession, EngineError, FinishReason, GenerationRequest, InferenceBackend, SequenceId,
+    StepOutput, TokenEvent,
+};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use scheduler::{ModelRegistry, SchedulerConfig, SchedulerHandle, SchedulerWorker};
 use tokio::sync::Mutex;
@@ -236,4 +240,145 @@ async fn dropping_undrained_queue_receiver_does_not_leak_queue_depth() {
     // Dropping the receiver without spawning a worker must still decrement llm_queue_depth.
     drop(rx);
     assert_eq!(metric_value(&handle.render(), "llm_queue_depth"), Some(0.0));
+}
+
+struct ScriptedContinuousSession {
+    next_id: u64,
+    active: BTreeMap<SequenceId, (usize, usize)>,
+}
+
+impl ContinuousSession for ScriptedContinuousSession {
+    fn add_request(&mut self, request: GenerationRequest) -> Result<SequenceId, EngineError> {
+        let id = SequenceId(self.next_id);
+        self.next_id += 1;
+        self.active.insert(id, (0, request.max_tokens));
+        Ok(id)
+    }
+
+    fn remove_sequence(&mut self, id: SequenceId) {
+        self.active.remove(&id);
+    }
+
+    fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    fn step(&mut self) -> Vec<(SequenceId, StepOutput)> {
+        let mut out = Vec::new();
+        let mut done = Vec::new();
+        for (&id, (emitted, max_tokens)) in &mut self.active {
+            *emitted += 1;
+            let is_final = *emitted >= *max_tokens;
+            out.push((
+                id,
+                StepOutput::Token(TokenEvent {
+                    token_id: *emitted as u32,
+                    text: format!("t{emitted}"),
+                    is_final,
+                    finish_reason: if is_final {
+                        Some(FinishReason::Length)
+                    } else {
+                        None
+                    },
+                }),
+            ));
+            if is_final {
+                done.push(id);
+            }
+        }
+        for id in done {
+            self.active.remove(&id);
+        }
+        out
+    }
+}
+
+struct ContinuousMetricsBackend;
+
+impl InferenceBackend for ContinuousMetricsBackend {
+    fn model_name(&self) -> &str {
+        "qwen-cont-metrics"
+    }
+
+    fn encode(&self, prompt: &str) -> Result<Vec<u32>, EngineError> {
+        Ok(prompt.bytes().map(u32::from).collect())
+    }
+
+    fn decode(&self, token_ids: &[u32]) -> Result<String, EngineError> {
+        let bytes: Vec<u8> = token_ids.iter().map(|&id| id as u8).collect();
+        String::from_utf8(bytes).map_err(|e| EngineError::Tokenization(e.to_string()))
+    }
+
+    fn generate(
+        &self,
+        _request: &GenerationRequest,
+        _is_cancelled: &(dyn Fn() -> bool + Sync),
+        _on_token: &mut dyn FnMut(TokenEvent),
+    ) -> Result<FinishReason, EngineError> {
+        unreachable!()
+    }
+
+    fn create_session(&self) -> Result<Option<Box<dyn ContinuousSession>>, EngineError> {
+        Ok(Some(Box::new(ScriptedContinuousSession {
+            next_id: 1,
+            active: BTreeMap::new(),
+        })))
+    }
+}
+
+#[tokio::test]
+async fn continuous_mode_records_metrics_and_returns_gauges_to_zero() {
+    let _guard = test_lock().lock().await;
+    let handle = prometheus_handle();
+
+    let before = handle.render();
+    let tokens_before = metric_value(&before, "llm_tokens_generated_total").unwrap_or(0.0);
+    let ttft_count_before = metric_value(&before, "llm_ttft_seconds_count").unwrap_or(0.0);
+    let itl_count_before = metric_value(&before, "llm_itl_seconds_count").unwrap_or(0.0);
+    let batch_count_before = metric_value(&before, "llm_batch_size_count").unwrap_or(0.0);
+
+    let registry = Arc::new(ModelRegistry::new(Arc::new(ContinuousMetricsBackend)));
+    let config = SchedulerConfig {
+        max_queue_size: 8,
+        max_batch_size: 2,
+        max_queue_delay_ms: 0,
+        continuous_batching: true,
+    };
+    let (sched, rx) = SchedulerHandle::new(&config);
+
+    // Req 1: 1 token, Req 2: 3 tokens -> 4 generated tokens, 2 TTFT, 2 ITL, 3 step batches.
+    let mut r1 = make_request("cm1", "qwen-cont-metrics");
+    r1.max_tokens = 1;
+    let mut r2 = make_request("cm2", "qwen-cont-metrics");
+    r2.max_tokens = 3;
+
+    let mut rx1 = sched.submit(r1, CancellationToken::new()).unwrap();
+    let mut rx2 = sched.submit(r2, CancellationToken::new()).unwrap();
+
+    let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
+    while rx1.recv().await.is_some() {}
+    while rx2.recv().await.is_some() {}
+
+    drop(sched);
+    worker.await.unwrap();
+
+    let after = handle.render();
+    assert_eq!(metric_value(&after, "llm_queue_depth"), Some(0.0));
+    assert_eq!(metric_value(&after, "llm_active_requests"), Some(0.0));
+    assert_eq!(
+        metric_value(&after, "llm_tokens_generated_total").unwrap_or(0.0) - tokens_before,
+        4.0
+    );
+    assert_eq!(
+        metric_value(&after, "llm_ttft_seconds_count").unwrap_or(0.0) - ttft_count_before,
+        2.0
+    );
+    assert_eq!(
+        metric_value(&after, "llm_itl_seconds_count").unwrap_or(0.0) - itl_count_before,
+        2.0
+    );
+    assert_eq!(
+        metric_value(&after, "llm_batch_size_count").unwrap_or(0.0) - batch_count_before,
+        3.0
+    );
 }
