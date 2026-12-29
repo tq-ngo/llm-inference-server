@@ -135,13 +135,23 @@ Restrict HTTP (`8080`) and gRPC (`8081`) to **only your current public IPv4 addr
      llm-inference-server:cuda
    ```
 
-   **On a CPU VM:**
+   **On a CPU VM (server only):**
    ```bash
    docker build -f deploy/Dockerfile -t llm-inference-server:cpu .
    docker run --rm -p 8080:8080 -p 8081:8081 \
      -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-     llm-inference-server:cpu
+     llm-inference-server:cpu \
+     --http-addr 0.0.0.0:8080 --grpc-addr 0.0.0.0:8081 \
+     --max-batch-size 4 --continuous-batching
    ```
+
+   **One-command observability stack (Server + Prometheus + Grafana):**
+   ```bash
+   docker compose -f deploy/docker-compose.yml up --build -d
+   ```
+   - Opens HTTP/SSE on `:8080`, gRPC on `:8081`, Prometheus on `:9090`, and a pre-provisioned Grafana dashboard on `:3000` (anonymous viewer enabled).
+   - To view Grafana from your laptop, add port `3000` to your IP-restricted `allow-llm-server-from-my-ip` firewall rule (or use an SSH tunnel: `ssh -L 3000:localhost:3000 <VM>`).
+   - Stop the stack with `docker compose -f deploy/docker-compose.yml down`.
 
 4. Test from your laptop using the VM's **External IP**:
    ```bash
