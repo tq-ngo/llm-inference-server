@@ -135,7 +135,17 @@ Restrict HTTP (`8080`) and gRPC (`8081`) to **only your current public IPv4 addr
      llm-inference-server:cuda
    ```
 
-   **On a CPU VM (server only):**
+   **On a CPU VM (fast deploy using pre-built GHCR image — no local Rust build):**
+   ```bash
+   docker pull ghcr.io/tq-ngo/llm-inference-server:cpu-latest
+   docker run --rm -p 8080:8080 -p 8081:8081 \
+     -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
+     ghcr.io/tq-ngo/llm-inference-server:cpu-latest \
+     --http-addr 0.0.0.0:8080 --grpc-addr 0.0.0.0:8081 \
+     --max-batch-size 4 --continuous-batching
+   ```
+
+   **On a CPU VM (build locally on VM):**
    ```bash
    docker build -f deploy/Dockerfile -t llm-inference-server:cpu .
    docker run --rm -p 8080:8080 -p 8081:8081 \
@@ -147,7 +157,9 @@ Restrict HTTP (`8080`) and gRPC (`8081`) to **only your current public IPv4 addr
 
    **One-command observability stack (Server + Prometheus + Grafana):**
    ```bash
-   docker compose -f deploy/docker-compose.yml up --build -d
+   # Pull pre-built image from GHCR and start all 3 services (or pass --build to compile locally)
+   docker compose -f deploy/docker-compose.yml pull
+   docker compose -f deploy/docker-compose.yml up -d
    ```
    - Opens HTTP/SSE on `:8080`, gRPC on `:8081`, Prometheus on `:9090`, and a pre-provisioned Grafana dashboard on `:3000` (anonymous viewer enabled).
    - To view Grafana from your laptop, add port `3000` to your IP-restricted `allow-llm-server-from-my-ip` firewall rule (or use an SSH tunnel: `ssh -L 3000:localhost:3000 <VM>`).

@@ -3,7 +3,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: llm-inference-server:cpu
+    image: ${LLM_SERVER_IMAGE:-ghcr.io/tq-ngo/llm-inference-server:cpu-latest}
     ports:
       - "8080:8080"
       - "8081:8081"
