@@ -1,0 +1,91 @@
+name: Build & Publish Container Image
+
+on:
+  workflow_call:
+    inputs:
+      dockerfile:
+        description: "Path to Dockerfile relative to repository root"
+        type: string
+        required: true
+      tag-prefix:
+        description: "Prefix for GHCR tags and Buildx cache scope (e.g. cpu, cuda-sm75)"
+        type: string
+        required: true
+      push:
+        description: "Push image to GHCR with provenance and SBOM attestations"
+        type: boolean
+        default: false
+      build-args:
+        description: "Optional newline-separated Docker build-args"
+        type: string
+        default: ""
+      free-disk-space:
+        description: "Remove pre-installed runner toolchains before large builds (e.g. CUDA)"
+        type: boolean
+        default: false
+      timeout-minutes:
+        description: "Maximum job runtime in minutes"
+        type: number
+        default: 30
+
+permissions: {}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  publish:
+    name: Build (${{ inputs.tag-prefix }})
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Free runner disk space
+        if: inputs.free-disk-space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: inputs.push
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ inputs.tag-prefix }}-latest,enable={{is_default_branch}}
+            type=sha,prefix=${{ inputs.tag-prefix }}-
+            type=semver,pattern=${{ inputs.tag-prefix }}-{{version}}
+
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ inputs.dockerfile }}
+          platforms: linux/amd64
+          build-args: ${{ inputs.build-args }}
+          push: ${{ inputs.push }}
+          provenance: ${{ inputs.push && 'mode=max' || 'false' }}
+          sbom: ${{ inputs.push }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ inputs.tag-prefix }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.tag-prefix }}
