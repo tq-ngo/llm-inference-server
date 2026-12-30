@@ -6,6 +6,7 @@ FROM rust:slim-bookworm AS builder
 ARG FEATURES=cpu
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
     pkg-config \
     protobuf-compiler \
     libssl-dev \
