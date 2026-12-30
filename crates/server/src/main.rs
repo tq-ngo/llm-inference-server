@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -15,14 +16,14 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(
     name = "llm-inference-server",
-    about = "Triton-inspired Rust LLM inference server"
+    about = "Rust LLM inference server with HTTP/SSE and gRPC ingress"
 )]
 struct Args {
     /// Address for HTTP/REST + SSE + /metrics
     #[arg(long, default_value = "127.0.0.1:8080")]
     http_addr: SocketAddr,
 
-    /// Address for Triton-inspired gRPC API
+    /// Address for gRPC API
     #[arg(long, default_value = "127.0.0.1:8081")]
     grpc_addr: SocketAddr,
 
@@ -72,10 +73,21 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let model_id = args.model_id.clone();
-    let backend = tokio::task::spawn_blocking(move || Qwen2Backend::from_hf(&model_id, device))
-        .await
-        .context("model loader task panicked")?
-        .context("failed to load Qwen2 backend")?;
+    let backend = tokio::task::spawn_blocking(move || {
+        let local_path = Path::new(&model_id);
+        if local_path.is_dir() {
+            let model_name = local_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&model_id);
+            Qwen2Backend::from_local_dir(model_name, local_path, device)
+        } else {
+            Qwen2Backend::from_hf(&model_id, device)
+        }
+    })
+    .await
+    .context("model loader task panicked")?
+    .context("failed to load Qwen2 backend")?;
 
     let registry = Arc::new(ModelRegistry::new(Arc::new(backend)));
     let default_model = registry.model_name().to_string();

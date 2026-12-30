@@ -117,7 +117,10 @@ async fn metrics_endpoint_renders_http_outcomes_and_backpressure() {
         .expect("missing content-type")
         .to_str()
         .unwrap();
-    assert!(ct.starts_with("text/plain"), "unexpected content-type: {ct}");
+    assert!(
+        ct.starts_with("text/plain"),
+        "unexpected content-type: {ct}"
+    );
     let before = String::from_utf8(
         before_resp
             .into_body()
@@ -209,7 +212,9 @@ async fn metrics_endpoint_renders_http_outcomes_and_backpressure() {
                 .method("POST")
                 .uri("/v1/completions")
                 .header("content-type", "application/json")
-                .body(Body::from(serde_json::json!({ "prompt": "hi" }).to_string()))
+                .body(Body::from(
+                    serde_json::json!({ "prompt": "hi" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -272,7 +277,8 @@ async fn grpc_records_ok_and_queue_full_outcomes() {
         ..Default::default()
     });
     let worker = SchedulerWorker::spawn(rx, Arc::clone(&registry));
-    let svc = InferenceGrpcService::new(AppState::new(scheduler, Arc::clone(&registry), "qwen-test"));
+    let svc =
+        InferenceGrpcService::new(AppState::new(scheduler, Arc::clone(&registry), "qwen-test"));
 
     // 1. Unary infer
     svc.infer(tonic::Request::new(InferRequest {

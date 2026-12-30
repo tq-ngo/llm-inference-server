@@ -289,13 +289,8 @@ impl<M: StepModel, C: TokenCodec> ContinuousSession for StepSession<M, C> {
 
             match self.model.prefill(&prompt_tokens, &mut seq.cache) {
                 Ok(logits) => {
-                    let (out, done) = Self::sample_and_emit(
-                        &self.codec,
-                        &self.stop_token_ids,
-                        seq,
-                        &logits,
-                        0,
-                    );
+                    let (out, done) =
+                        Self::sample_and_emit(&self.codec, &self.stop_token_ids, seq, &logits, 0);
                     outputs.push((id, out));
                     if done {
                         to_remove.push(id);
@@ -564,7 +559,11 @@ mod tests {
         // Step 2: Seq 0 decodes token 4 (final Length -> evicted!), Seq 1 prefills token 6.
         let out = session.step();
         assert_eq!(out.len(), 2);
-        assert_eq!(session.active_count(), 1, "Seq 0 must be evicted immediately");
+        assert_eq!(
+            session.active_count(),
+            1,
+            "Seq 0 must be evicted immediately"
+        );
         assert_eq!(
             *dropped.lock().unwrap(),
             vec![0],

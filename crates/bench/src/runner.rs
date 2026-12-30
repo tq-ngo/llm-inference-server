@@ -227,9 +227,8 @@ async fn run_http_request(client: reqwest::Client, cfg: &BenchConfig) -> Request
             if let Some(data) = line.strip_prefix("data:") {
                 let payload = data.trim();
                 if current_event.as_deref() == Some("error") {
-                    return tracker.finish(RequestOutcome::Error(format!(
-                        "SSE error event: {payload}"
-                    )));
+                    return tracker
+                        .finish(RequestOutcome::Error(format!("SSE error event: {payload}")));
                 }
 
                 match serde_json::from_str::<SseChunk>(payload) {

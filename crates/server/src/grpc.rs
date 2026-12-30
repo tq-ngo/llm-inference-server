@@ -170,23 +170,25 @@ impl InferenceService for InferenceGrpcService {
             let req_id = submitted.request_id;
             let outcome = StreamOutcomeTracker::new(Protocol::Grpc);
             let outcome_map = outcome.clone();
-            let chunk_stream = ReceiverStream::new(submitted.token_rx).map(move |item| match item {
-                Ok(token) => Ok(InferStreamChunk {
-                    request_id: req_id.clone(),
-                    token_text: token.text,
-                    is_final: token.is_final,
-                    finish_reason: token
-                        .finish_reason
-                        .map(|r| finish_reason_as_str(r).to_string())
-                        .unwrap_or_default(),
-                }),
-                Err(err) => {
-                    outcome_map.record_once(Outcome::from_scheduler_error(&err));
-                    Err(map_grpc_status(&err))
-                }
-            });
+            let chunk_stream =
+                ReceiverStream::new(submitted.token_rx).map(move |item| match item {
+                    Ok(token) => Ok(InferStreamChunk {
+                        request_id: req_id.clone(),
+                        token_text: token.text,
+                        is_final: token.is_final,
+                        finish_reason: token
+                            .finish_reason
+                            .map(|r| finish_reason_as_str(r).to_string())
+                            .unwrap_or_default(),
+                    }),
+                    Err(err) => {
+                        outcome_map.record_once(Outcome::from_scheduler_error(&err));
+                        Err(map_grpc_status(&err))
+                    }
+                });
 
-            let guarded = CancelOnDropStream::new(chunk_stream, submitted.cancel, stream_span, outcome);
+            let guarded =
+                CancelOnDropStream::new(chunk_stream, submitted.cancel, stream_span, outcome);
             Ok(Response::new(Box::pin(guarded) as Self::StreamInferStream))
         }
         .instrument(span)

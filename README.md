@@ -7,56 +7,73 @@ The project focuses on the **serving, scheduling, and batching plane**—with bo
 
 ```text
 HTTP/SSE (axum :8080) ──┐
-                        ├──► Bounded Queue ──► Scheduler (Dynamic → Continuous Batching)
+                        ├──► Bounded Queue ──► Scheduler (FIFO | Dynamic | Continuous Batching)
 gRPC    (tonic :8081) ──┘                          │
                                                    ▼
                                             ModelRegistry
                                                    │
                                                    ▼
                                       candle Engine (cpu | metal | cuda)
-                                      Qwen2.5-0.5B–7B on GCP NVIDIA T4 (CUDA)
+                                      Stateless Qwen2Model + Per-Sequence KV Cache
 ```
 
-See [docs/architecture.md](docs/architecture.md) for the full design blueprint and LLM serving glossary.
+See [docs/architecture.md](docs/architecture.md) for the design blueprint and LLM serving glossary, and [docs/benchmarks.md](docs/benchmarks.md) for recorded GCP benchmarks across FIFO, dynamic, and continuous batching.
 
 ## Workspace Layout
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/proto` | Triton/KServe-inspired `.proto` definitions and generated gRPC code |
-| `crates/engine` | `InferenceBackend` trait and `candle` Qwen2.5 runner (`cpu`, `metal`, `cuda` features) |
-| `crates/scheduler` | Bounded queue, backpressure, cancellation, dynamic & continuous batching, `ModelRegistry` |
+| `crates/proto` | Protocol Buffers definitions and generated gRPC service code |
+| `crates/engine` | `InferenceBackend`, `ContinuousSession`, stateless `Qwen2Model` with per-sequence KV caches (`cpu`, `metal`, `cuda`) |
+| `crates/scheduler` | Bounded queue, backpressure, cancellation, FIFO / dynamic / continuous batching, `ModelRegistry` |
 | `crates/server` | `axum` HTTP/SSE + `tonic` gRPC servers, `/healthz`, `/readyz`, `/metrics`, graceful shutdown |
-| `crates/bench` | Companion load-generator CLI measuring TTFT, ITL, and tokens/sec |
-| `deploy/` | Multi-stage CPU & CUDA Dockerfiles, Prometheus config, and GCP T4 deployment guide |
-| `docs/` | Architecture notes, glossary, and benchmark logs |
+| `crates/bench` | Companion load-generator CLI measuring TTFT, ITL, E2E latency, and tokens/sec |
+| `deploy/` | Multi-stage CPU & CUDA Dockerfiles, Docker Compose + Prometheus + Grafana stack, and GCP deployment guide |
+| `docs/` | Architecture notes, Candle technical research, and benchmark logs |
 
-## Prerequisites (macOS Apple Silicon)
+## Quick Start
 
-1. **Install Rust (`rustup`):**
-   ```bash
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   source "$HOME/.cargo/env"
-   ```
-2. **Install Protocol Buffers compiler (`protoc`)** (needed by `crates/proto`):
-   ```bash
-   brew install protobuf
-   ```
-3. **Verify the workspace compiles:**
+### Prerequisites (macOS Apple Silicon / Linux)
+
+1. **Install Rust (`rustup`)** and **Protocol Buffers compiler (`protoc`)** (`brew install protobuf` on macOS or `apt-get install protobuf-compiler` on Debian/Ubuntu).
+2. **Verify the workspace:**
    ```bash
    cargo check --workspace
    cargo test --workspace
    ```
-4. **Enable Apple Silicon GPU acceleration (Metal) when running the engine:**
-   ```bash
-   cargo run -p server --features metal
-   ```
 
-## Planned Capabilities
+### Run Locally
 
-- **Engine:** Pure Rust `candle` runner for `Qwen2.5-0.5B-Instruct` through `7B` on GCP NVIDIA T4 (`cuda`, `F16`) with `cpu` and `metal` fallbacks
-- **Dual-Protocol Ingress:** HTTP/SSE (`axum`) and Triton-inspired gRPC (`tonic`) feeding a shared scheduler channel, with graceful `SIGTERM` drain
-- **Observability & Benchmarking:** Structured `tracing` logs, Prometheus `/metrics` (TTFT, ITL, tokens/sec, queue depth, batch size), and `crates/bench` load generator
-- **Backpressure & Batching:** Bounded queue (`429` / `RESOURCE_EXHAUSTED`), disconnect cancellation, dynamic batching, and continuous (iteration-level) batching
-- **Cloud Deployment:** Multi-stage CUDA Docker image deployed to GCP Artifact Registry and Compute Engine `n1-standard-4` + NVIDIA T4
-- **Multi-Model Registry:** Model repository configuration, dynamic load/unload API, and per-model routing
+```bash
+# Continuous (iteration-level) batching on CPU
+cargo run --release -p server -- \
+  --max-batch-size 4 \
+  --continuous-batching
+
+# Apple Silicon GPU acceleration (Metal, macOS 14+)
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo run --release --features metal -p server -- \
+  --max-batch-size 4 \
+  --continuous-batching
+```
+
+### Run with Docker Compose (Server + Prometheus + Grafana)
+
+```bash
+# Pull pre-built CPU image from GHCR and launch server (:8080/:8081), Prometheus (:9090), and Grafana (:3000)
+docker compose -f deploy/docker-compose.yml pull
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+See [deploy/gcp/README.md](deploy/gcp/README.md) for GCP Compute Engine (CPU, NVIDIA T4, and L4) deployment instructions.
+
+## Capabilities
+
+- **Engine:** Pure Rust `candle` runner for `Qwen2.5-0.5B-Instruct` (HF Hub or local directory) with a stateless `Qwen2Model` and per-sequence KV caches (`cpu`, `metal`, `cuda`).
+- **Dual-Protocol Ingress:** HTTP/SSE (`axum`) and gRPC (`tonic`) feeding a shared bounded scheduler queue, with graceful `SIGTERM` drain.
+- **Scheduling & Backpressure:** Bounded queue (`429` / `RESOURCE_EXHAUSTED`), client-disconnect cancellation, FIFO baseline, dynamic batching, and continuous (iteration-level) batching.
+- **Observability & Benchmarking:** Structured `tracing` logs, Prometheus `/metrics` (TTFT, ITL, tokens/sec, queue depth, active requests, batch size), pre-provisioned Grafana dashboard, and `crates/bench` concurrent load generator.
+- **CI & Cloud Deployment:** GitHub Actions CI (`rustfmt`, `clippy`, `cargo test --workspace`) with automated GHCR container builds and GCP CPU/CUDA deployment guides.
+
+## Roadmap
+
+- **Multi-Model Registry:** Model repository configuration, dynamic load/unload endpoints, and per-model routing/batching queues.

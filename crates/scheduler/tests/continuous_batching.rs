@@ -166,10 +166,16 @@ async fn evicts_finished_request_and_admits_waiting_request_mid_batch() {
     // - req-short (1 token) + req-long (4 tokens) fill max_batch_size=2 on step 1
     // - req-waiting (2 tokens) must be admitted immediately on step 2 after req-short exits!
     let mut rx_short = handle
-        .submit(make_request("short", "qwen-cont", 1), CancellationToken::new())
+        .submit(
+            make_request("short", "qwen-cont", 1),
+            CancellationToken::new(),
+        )
         .unwrap();
     let mut rx_long = handle
-        .submit(make_request("long", "qwen-cont", 4), CancellationToken::new())
+        .submit(
+            make_request("long", "qwen-cont", 4),
+            CancellationToken::new(),
+        )
         .unwrap();
     let mut rx_waiting = handle
         .submit(
@@ -237,7 +243,10 @@ async fn cancelling_mid_stream_evicts_sequence_from_session_immediately() {
         .submit(make_request("cancel-me", "qwen-cont", 4), cancel.clone())
         .unwrap();
     let mut rx_keep = handle
-        .submit(make_request("keep-me", "qwen-cont", 2), CancellationToken::new())
+        .submit(
+            make_request("keep-me", "qwen-cont", 2),
+            CancellationToken::new(),
+        )
         .unwrap();
 
     let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
@@ -280,10 +289,16 @@ async fn forwards_panic_to_all_active_requests_and_recovers_for_next_request() {
     let (handle, rx) = SchedulerHandle::new(&config);
 
     let mut rx1 = handle
-        .submit(make_request("p1", "qwen-panic", 2), CancellationToken::new())
+        .submit(
+            make_request("p1", "qwen-panic", 2),
+            CancellationToken::new(),
+        )
         .unwrap();
     let mut rx2 = handle
-        .submit(make_request("p2", "qwen-panic", 2), CancellationToken::new())
+        .submit(
+            make_request("p2", "qwen-panic", 2),
+            CancellationToken::new(),
+        )
         .unwrap();
 
     let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
@@ -324,13 +339,22 @@ async fn graceful_drain_completes_active_and_queued_requests_in_continuous_mode(
     let (handle, rx) = SchedulerHandle::new(&config);
 
     let mut rx1 = handle
-        .submit(make_request("d1", "qwen-drain", 2), CancellationToken::new())
+        .submit(
+            make_request("d1", "qwen-drain", 2),
+            CancellationToken::new(),
+        )
         .unwrap();
     let mut rx2 = handle
-        .submit(make_request("d2", "qwen-drain", 3), CancellationToken::new())
+        .submit(
+            make_request("d2", "qwen-drain", 3),
+            CancellationToken::new(),
+        )
         .unwrap();
     let mut rx3 = handle
-        .submit(make_request("d3", "qwen-drain", 1), CancellationToken::new())
+        .submit(
+            make_request("d3", "qwen-drain", 1),
+            CancellationToken::new(),
+        )
         .unwrap();
 
     // Initiate graceful drain immediately by dropping the only SchedulerHandle.

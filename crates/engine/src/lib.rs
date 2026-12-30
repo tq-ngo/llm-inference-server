@@ -2,7 +2,7 @@ mod continuous;
 mod qwen2;
 mod qwen2_model;
 
-pub use qwen2::{select_dtype, Qwen2Backend, QWEN2_PAD_TOKEN_ID, QWEN2_STOP_TOKEN_IDS};
+pub use qwen2::{select_dtype, Qwen2Backend, QWEN2_STOP_TOKEN_IDS};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -24,6 +24,14 @@ pub struct TokenEvent {
     pub text: String,
     pub is_final: bool,
     pub finish_reason: Option<FinishReason>,
+}
+
+impl TokenEvent {
+    /// Returns `true` for zero-text EOS sentinel events emitted when generation stops
+    /// on a stop token without producing user-visible text.
+    pub fn is_stop_sentinel(&self) -> bool {
+        self.is_final && self.text.is_empty() && self.finish_reason == Some(FinishReason::Stop)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -117,7 +125,10 @@ pub trait InferenceBackend: Send + Sync {
     /// Defaults to sequential execution via [`Self::generate`] so simple backends and test
     /// doubles work without extra boilerplate. Backends that support batched forward passes
     /// override this to share matrix multiplications across the batch.
-    fn generate_batch(&self, batch: &mut [BatchItem<'_>]) -> Vec<Result<FinishReason, EngineError>> {
+    fn generate_batch(
+        &self,
+        batch: &mut [BatchItem<'_>],
+    ) -> Vec<Result<FinishReason, EngineError>> {
         batch
             .iter_mut()
             .map(|item| self.generate(item.request, item.is_cancelled, item.on_token))

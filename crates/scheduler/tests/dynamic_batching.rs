@@ -46,7 +46,10 @@ impl InferenceBackend for RecordingBatchBackend {
         unreachable!("scheduler should dispatch via generate_batch")
     }
 
-    fn generate_batch(&self, batch: &mut [BatchItem<'_>]) -> Vec<Result<FinishReason, EngineError>> {
+    fn generate_batch(
+        &self,
+        batch: &mut [BatchItem<'_>],
+    ) -> Vec<Result<FinishReason, EngineError>> {
         if self.panic_on_batch {
             panic!("simulated batch panic");
         }
@@ -125,10 +128,7 @@ async fn batches_queued_requests_up_to_max_batch_size() {
     let observed = batches.lock().unwrap().clone();
     assert_eq!(
         observed,
-        vec![
-            vec!["req-1", "req-2", "req-3"],
-            vec!["req-4", "req-5"],
-        ]
+        vec![vec!["req-1", "req-2", "req-3"], vec!["req-4", "req-5"],]
     );
 }
 
@@ -192,10 +192,16 @@ async fn filters_precancelled_and_unknown_model_before_forming_batch() {
         )
         .unwrap();
     let mut rx_ok1 = handle
-        .submit(make_request("req-ok1", "qwen-dyn"), CancellationToken::new())
+        .submit(
+            make_request("req-ok1", "qwen-dyn"),
+            CancellationToken::new(),
+        )
         .unwrap();
     let mut rx_ok2 = handle
-        .submit(make_request("req-ok2", "qwen-dyn"), CancellationToken::new())
+        .submit(
+            make_request("req-ok2", "qwen-dyn"),
+            CancellationToken::new(),
+        )
         .unwrap();
 
     let worker = SchedulerWorker::spawn_with_config(rx, registry, config);

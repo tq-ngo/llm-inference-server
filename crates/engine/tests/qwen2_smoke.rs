@@ -15,8 +15,9 @@ fn qwen2_5_0_5b_generates_tokens_end_to_end() {
     let request = GenerationRequest {
         request_id: "smoke-test-1".to_string(),
         model_name: backend.model_name().to_string(),
-        prompt: "<|im_start|>user\nSay hello in one short sentence.<|im_end|>\n<|im_start|>assistant\n"
-            .to_string(),
+        prompt:
+            "<|im_start|>user\nSay hello in one short sentence.<|im_end|>\n<|im_start|>assistant\n"
+                .to_string(),
         max_tokens: 16,
         temperature: 0.0,
     };

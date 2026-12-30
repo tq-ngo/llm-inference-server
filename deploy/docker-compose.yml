@@ -8,7 +8,7 @@ services:
       - "8080:8080"
       - "8081:8081"
     volumes:
-      - ${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface
+      - ${HF_HOME:-${HOME}/.cache/huggingface}:/root/.cache/huggingface
     command:
       - "--http-addr"
       - "0.0.0.0:8080"
@@ -21,6 +21,16 @@ services:
       - "--max-batch-size"
       - "${MAX_BATCH_SIZE:-4}"
       - "--continuous-batching"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \"GET /healthz HTTP/1.0\\r\\n\\r\\n\" >&3 && grep -q \"200\" <&3'",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     restart: unless-stopped
 
   prometheus:
@@ -30,7 +40,8 @@ services:
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     depends_on:
-      - llm-server
+      llm-server:
+        condition: service_healthy
     restart: unless-stopped
 
   grafana:

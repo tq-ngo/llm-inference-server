@@ -22,9 +22,6 @@ use crate::{
 /// Stop token IDs for Qwen2.5 (`<|im_end|>` and `<|endoftext|>`).
 pub const QWEN2_STOP_TOKEN_IDS: [u32; 2] = [151_645, 151_643];
 
-/// Pad token ID for Qwen2.5 (`<|endoftext|>`), retained for public API compatibility.
-pub const QWEN2_PAD_TOKEN_ID: u32 = 151_643;
-
 /// Select the compute dtype for a target device.
 ///
 /// - CPU uses `F32` because `candle`'s CPU matmul rejects `BF16` (and `accelerate` rejects `F16`).
@@ -333,7 +330,10 @@ impl InferenceBackend for Qwen2Backend {
             .expect("single-item batch returns one result")
     }
 
-    fn generate_batch(&self, batch: &mut [BatchItem<'_>]) -> Vec<Result<FinishReason, EngineError>> {
+    fn generate_batch(
+        &self,
+        batch: &mut [BatchItem<'_>],
+    ) -> Vec<Result<FinishReason, EngineError>> {
         if batch.is_empty() {
             return Vec::new();
         }

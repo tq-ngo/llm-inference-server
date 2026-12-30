@@ -192,11 +192,16 @@ impl Attention {
         let (b_sz, q_len, _) = xs.dims3()?;
         let (q, k, v) = self.project_qkv(xs)?;
 
-        let (q, k) = self.rotary_emb.apply_rotary_emb_qkv(&q, &k, seqlen_offset)?;
+        let (q, k) = self
+            .rotary_emb
+            .apply_rotary_emb_qkv(&q, &k, seqlen_offset)?;
 
         let (k, v) = match cache_slot {
             None => (k, v),
-            Some((prev_k, prev_v)) => (Tensor::cat(&[prev_k, &k], 2)?, Tensor::cat(&[prev_v, &v], 2)?),
+            Some((prev_k, prev_v)) => (
+                Tensor::cat(&[prev_k, &k], 2)?,
+                Tensor::cat(&[prev_v, &v], 2)?,
+            ),
         };
         *cache_slot = Some((k.clone(), v.clone()));
 
@@ -307,7 +312,9 @@ impl DecoderLayer {
     ) -> Result<Tensor> {
         let residual = xs;
         let xs = self.input_layernorm.forward(xs)?;
-        let xs = self.self_attn.forward_decode_batch(&xs, caches, layer_idx)?;
+        let xs = self
+            .self_attn
+            .forward_decode_batch(&xs, caches, layer_idx)?;
         let xs = (xs + residual)?;
         let residual = &xs;
         let xs = xs.apply(&self.post_attention_layernorm)?.apply(&self.mlp)?;
@@ -337,7 +344,11 @@ impl Qwen2Model {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let vb_l = vb_m.pp("layers");
         for layer_idx in 0..cfg.num_hidden_layers {
-            layers.push(DecoderLayer::new(rotary_emb.clone(), cfg, vb_l.pp(layer_idx))?);
+            layers.push(DecoderLayer::new(
+                rotary_emb.clone(),
+                cfg,
+                vb_l.pp(layer_idx),
+            )?);
         }
         let norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb_m.pp("norm"))?;
         let lm_head = if cfg.tie_word_embeddings {
@@ -378,8 +389,8 @@ impl Qwen2Model {
                 })
             })
             .collect();
-        let mask = Tensor::from_slice(&mask, (tgt_len, tgt_len), &self.device)?
-            .to_dtype(self.dtype)?;
+        let mask =
+            Tensor::from_slice(&mask, (tgt_len, tgt_len), &self.device)?.to_dtype(self.dtype)?;
         let mask = if seqlen_offset > 0 {
             let mask0 = Tensor::zeros((tgt_len, seqlen_offset), self.dtype, &self.device)?;
             Tensor::cat(&[&mask0, &mask], D::Minus1)?
@@ -532,8 +543,8 @@ mod tests {
     }
 
     #[test]
-    fn continuous_prefill_and_batched_decode_matches_candle_reference_across_admission_and_eviction()
-    {
+    fn continuous_prefill_and_batched_decode_matches_candle_reference_across_admission_and_eviction(
+    ) {
         let dev = Device::Cpu;
         let cfg = tiny_config(true);
         let varmap = build_deterministic_varmap(&cfg, &dev);
@@ -660,8 +671,18 @@ mod tests {
             .unwrap();
         assert_eq!(cache_a.seq_len(), 5);
         assert_eq!(cache_b.seq_len(), 6);
-        assert_close(&batch_d1.i(0).unwrap(), &ref_a_decodes[1], 1e-4, "A decode 1");
-        assert_close(&batch_d1.i(1).unwrap(), &ref_b_decodes[0], 1e-4, "B decode 0");
+        assert_close(
+            &batch_d1.i(0).unwrap(),
+            &ref_a_decodes[1],
+            1e-4,
+            "A decode 1",
+        );
+        assert_close(
+            &batch_d1.i(1).unwrap(),
+            &ref_b_decodes[0],
+            1e-4,
+            "B decode 0",
+        );
 
         let batch_d2 = model
             .forward_decode_batch(
@@ -671,8 +692,18 @@ mod tests {
             .unwrap();
         assert_eq!(cache_a.seq_len(), 6);
         assert_eq!(cache_b.seq_len(), 7);
-        assert_close(&batch_d2.i(0).unwrap(), &ref_a_decodes[2], 1e-4, "A decode 2");
-        assert_close(&batch_d2.i(1).unwrap(), &ref_b_decodes[1], 1e-4, "B decode 1");
+        assert_close(
+            &batch_d2.i(0).unwrap(),
+            &ref_a_decodes[2],
+            1e-4,
+            "A decode 2",
+        );
+        assert_close(
+            &batch_d2.i(1).unwrap(),
+            &ref_b_decodes[1],
+            1e-4,
+            "B decode 1",
+        );
 
         drop(cache_a);
         let b_extra = model

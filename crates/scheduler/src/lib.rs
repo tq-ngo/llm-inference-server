@@ -110,7 +110,7 @@ pub struct SchedulerHandle {
 
 impl SchedulerHandle {
     pub fn new(config: &SchedulerConfig) -> (Self, mpsc::Receiver<ScheduledRequest>) {
-        let (tx, rx) = mpsc::channel(config.max_queue_size);
+        let (tx, rx) = mpsc::channel(config.max_queue_size.max(1));
         (Self { tx }, rx)
     }
 

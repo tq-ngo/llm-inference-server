@@ -161,11 +161,8 @@ pub(crate) async fn collect_tokens(
     while let Some(item) = token_rx.recv().await {
         match item {
             Ok(token) => {
-                let is_stop_sentinel = token.is_final
-                    && token.text.is_empty()
-                    && token.finish_reason == Some(FinishReason::Stop);
                 text.push_str(&token.text);
-                if !is_stop_sentinel {
+                if !token.is_stop_sentinel() {
                     completion_tokens += 1;
                 }
                 if let Some(reason) = token.finish_reason {

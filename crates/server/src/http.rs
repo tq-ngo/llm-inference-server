@@ -238,13 +238,18 @@ mod tests {
         backend_model: &str,
         default_model: &str,
         max_queue_size: usize,
-    ) -> (AppState, tokio::sync::mpsc::Receiver<scheduler::ScheduledRequest>) {
+    ) -> (
+        AppState,
+        tokio::sync::mpsc::Receiver<scheduler::ScheduledRequest>,
+    ) {
         let config = SchedulerConfig {
             max_queue_size,
             ..Default::default()
         };
         let (scheduler, rx) = SchedulerHandle::new(&config);
-        let registry = Arc::new(ModelRegistry::new(Arc::new(DummyBackend::new(backend_model))));
+        let registry = Arc::new(ModelRegistry::new(Arc::new(DummyBackend::new(
+            backend_model,
+        ))));
         (AppState::new(scheduler, registry, default_model), rx)
     }
 

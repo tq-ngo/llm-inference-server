@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::{
-    BatchItem, ContinuousSession, EngineError, FinishReason, GenerationRequest, InferenceBackend,
-    SequenceId, StepOutput, TokenEvent,
+    BatchItem, ContinuousSession, EngineError, GenerationRequest, InferenceBackend, SequenceId,
+    StepOutput, TokenEvent,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -50,10 +50,7 @@ fn record_token_metrics(
     submitted_at: Instant,
     last_token_at: &mut Option<Instant>,
 ) {
-    let is_stop_sentinel = event.is_final
-        && event.text.is_empty()
-        && event.finish_reason == Some(FinishReason::Stop);
-    if !is_stop_sentinel {
+    if !event.is_stop_sentinel() {
         let now = Instant::now();
         match *last_token_at {
             None => {
@@ -297,7 +294,14 @@ impl SchedulerWorker {
                                     &mut req.last_token_at,
                                 );
                                 let is_final = event.is_final;
-                                let send_failed = req.token_tx.send(Ok(event)).await.is_err();
+                                let send_failed = matches!(
+                                    tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        req.token_tx.send(Ok(event)),
+                                    )
+                                    .await,
+                                    Err(_) | Ok(Err(_))
+                                );
                                 if send_failed {
                                     Self::evict_continuous_sequence(
                                         seq_id,
@@ -533,9 +537,7 @@ mod tests {
     use engine::{EngineError, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
     use tokio_util::sync::CancellationToken;
 
-    use crate::{
-        ModelRegistry, SchedulerConfig, SchedulerError, SchedulerHandle, SchedulerWorker,
-    };
+    use crate::{ModelRegistry, SchedulerConfig, SchedulerError, SchedulerHandle, SchedulerWorker};
 
     struct StubBackend {
         model_name: String,
@@ -648,10 +650,16 @@ mod tests {
         let worker = SchedulerWorker::spawn(rx, registry);
 
         let mut rx1 = handle
-            .submit(make_request("req-1", "qwen-test", 3), CancellationToken::new())
+            .submit(
+                make_request("req-1", "qwen-test", 3),
+                CancellationToken::new(),
+            )
             .unwrap();
         let mut rx2 = handle
-            .submit(make_request("req-2", "qwen-test", 2), CancellationToken::new())
+            .submit(
+                make_request("req-2", "qwen-test", 2),
+                CancellationToken::new(),
+            )
             .unwrap();
 
         let mut events1 = Vec::new();
@@ -711,7 +719,10 @@ mod tests {
 
         // Worker remains healthy and processes subsequent valid requests.
         let mut good_rx = handle
-            .submit(make_request("req-good", "qwen-test", 1), CancellationToken::new())
+            .submit(
+                make_request("req-good", "qwen-test", 1),
+                CancellationToken::new(),
+            )
             .unwrap();
         let ev = good_rx.recv().await.unwrap().unwrap();
         assert_eq!(ev.text, "ok");
@@ -730,7 +741,10 @@ mod tests {
         let worker = SchedulerWorker::spawn(rx, registry);
 
         let mut token_rx = handle
-            .submit(make_request("req-err", "qwen-test", 4), CancellationToken::new())
+            .submit(
+                make_request("req-err", "qwen-test", 4),
+                CancellationToken::new(),
+            )
             .unwrap();
 
         let err = token_rx
@@ -782,7 +796,10 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let mut token_rx = handle
-            .submit(make_request("req-mid-cancel", "qwen-test", 4), cancel.clone())
+            .submit(
+                make_request("req-mid-cancel", "qwen-test", 4),
+                cancel.clone(),
+            )
             .unwrap();
 
         let first = token_rx.recv().await.unwrap().unwrap();
@@ -840,10 +857,16 @@ mod tests {
         let worker = SchedulerWorker::spawn(rx, registry);
 
         let mut rx1 = handle
-            .submit(make_request("req-1", "qwen-test", 2), CancellationToken::new())
+            .submit(
+                make_request("req-1", "qwen-test", 2),
+                CancellationToken::new(),
+            )
             .unwrap();
         let mut rx2 = handle
-            .submit(make_request("req-2", "qwen-test", 2), CancellationToken::new())
+            .submit(
+                make_request("req-2", "qwen-test", 2),
+                CancellationToken::new(),
+            )
             .unwrap();
 
         // Wait until req-1 is in-flight and paused after its first token.

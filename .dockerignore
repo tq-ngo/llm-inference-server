@@ -1,5 +1,9 @@
 target/
 .git/
 .github/
+.env*
 docs/
+deploy/grafana/
+deploy/docker-compose.yml
+deploy/prometheus.yml
 **/*.md
