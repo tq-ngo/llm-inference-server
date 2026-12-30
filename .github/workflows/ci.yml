@@ -2,8 +2,6 @@ name: CI & Container Images
 
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -62,6 +60,10 @@ jobs:
   docker-cpu:
     name: Build & Push CPU Image (GHCR)
     needs: ci
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
+      (github.event_name == 'workflow_dispatch' && inputs.build_cuda != true)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -112,6 +114,11 @@ jobs:
       contents: read
       packages: write
     steps:
+      - name: Free runner disk space for CUDA image build
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h
+
       - name: Checkout repository
         uses: actions/checkout@v4
 

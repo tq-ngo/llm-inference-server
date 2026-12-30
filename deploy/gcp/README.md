@@ -121,6 +121,15 @@ Restrict HTTP (`8080`) and gRPC (`8081`) to **only your current public IPv4 addr
 
    **On NVIDIA T4 (`CUDA_COMPUTE_CAP=75`):**
    ```bash
+   # Pull pre-built image from GHCR (triggered via Actions -> Run workflow -> build_cuda=true, cap=75)
+   docker pull ghcr.io/tq-ngo/llm-inference-server:cuda-sm75-latest
+   docker run --rm --gpus all -p 8080:8080 -p 8081:8081 \
+     -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
+     ghcr.io/tq-ngo/llm-inference-server:cuda-sm75-latest \
+     --http-addr 0.0.0.0:8080 --grpc-addr 0.0.0.0:8081 \
+     --max-batch-size 8 --continuous-batching
+
+   # Or build locally on the VM:
    docker build -f deploy/Dockerfile.cuda --build-arg CUDA_COMPUTE_CAP=75 -t llm-inference-server:cuda .
    docker run --rm --gpus all -p 8080:8080 -p 8081:8081 \
      -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
@@ -129,6 +138,15 @@ Restrict HTTP (`8080`) and gRPC (`8081`) to **only your current public IPv4 addr
 
    **On NVIDIA L4 (`CUDA_COMPUTE_CAP=89`):**
    ```bash
+   # Pull pre-built image from GHCR (triggered via Actions -> Run workflow -> build_cuda=true, cap=89)
+   docker pull ghcr.io/tq-ngo/llm-inference-server:cuda-sm89-latest
+   docker run --rm --gpus all -p 8080:8080 -p 8081:8081 \
+     -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
+     ghcr.io/tq-ngo/llm-inference-server:cuda-sm89-latest \
+     --http-addr 0.0.0.0:8080 --grpc-addr 0.0.0.0:8081 \
+     --max-batch-size 8 --continuous-batching
+
+   # Or build locally on the VM:
    docker build -f deploy/Dockerfile.cuda --build-arg CUDA_COMPUTE_CAP=89 -t llm-inference-server:cuda .
    docker run --rm --gpus all -p 8080:8080 -p 8081:8081 \
      -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \

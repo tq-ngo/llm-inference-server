@@ -2,7 +2,7 @@
 # Build CPU image:
 #   docker build -f deploy/Dockerfile -t llm-inference-server:cpu .
 
-FROM rust:1.85-slim AS builder
+FROM rust:slim-bookworm AS builder
 ARG FEATURES=cpu
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -12,10 +12,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release -p server --no-default-features --features "${FEATURES}"
+RUN cargo build --release --locked -p server --no-default-features --features "${FEATURES}"
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
