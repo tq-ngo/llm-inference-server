@@ -161,6 +161,7 @@ async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
             let state = match m.state {
                 ModelState::Loading => "loading".to_string(),
                 ModelState::Ready => "ready".to_string(),
+                ModelState::Unloading => "unloading".to_string(),
             };
             ModelInfoResponse {
                 model_name: m.model_name,
@@ -183,7 +184,7 @@ async fn load_model(State(state): State<AppState>, Json(req): Json<LoadModelRequ
             }),
         )
             .into_response(),
-        Err(err) => map_model_mgmt_error(err),
+        Err(err) => scheduler_error_response(err),
     }
 }
 
@@ -191,23 +192,16 @@ async fn unload_model(
     State(state): State<AppState>,
     Json(req): Json<UnloadModelRequest>,
 ) -> Response {
-    let model_name = req.model_name.trim().to_string();
-    if model_name.is_empty() {
-        return map_model_mgmt_error(SchedulerError::InvalidModelSpec(
-            "model_name must not be empty".to_string(),
-        ));
-    }
-
-    match state.registry.unload_model(&model_name).await {
+    match state.registry.unload_model(&req.model_name).await {
         Ok(()) => (
             StatusCode::OK,
             Json(UnloadModelResponse {
-                model_name,
+                model_name: req.model_name.trim().to_string(),
                 unloaded: true,
             }),
         )
             .into_response(),
-        Err(err) => map_model_mgmt_error(err),
+        Err(err) => scheduler_error_response(err),
     }
 }
 
@@ -306,37 +300,19 @@ async fn completions(
 
 fn map_scheduler_error(err: SchedulerError) -> Response {
     record_request_outcome(Protocol::Http, Outcome::from_scheduler_error(&err));
-    let status = match &err {
-        SchedulerError::QueueFull => StatusCode::TOO_MANY_REQUESTS,
-        SchedulerError::Engine(EngineError::ModelNotFound(_)) => StatusCode::NOT_FOUND,
-        SchedulerError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
-        SchedulerError::InvalidModelSpec(_) => StatusCode::BAD_REQUEST,
-        SchedulerError::ModelAlreadyLoaded(_) | SchedulerError::ModelLoading(_) => {
-            StatusCode::CONFLICT
-        }
-        SchedulerError::LoaderUnavailable => StatusCode::NOT_IMPLEMENTED,
-        SchedulerError::Cancelled | SchedulerError::Engine(_) => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-
-    (
-        status,
-        Json(ErrorBody {
-            error: err.to_string(),
-        }),
-    )
-        .into_response()
+    scheduler_error_response(err)
 }
 
-fn map_model_mgmt_error(err: SchedulerError) -> Response {
+fn scheduler_error_response(err: SchedulerError) -> Response {
     let status = match &err {
-        SchedulerError::InvalidModelSpec(_) => StatusCode::BAD_REQUEST,
-        SchedulerError::Engine(EngineError::ModelNotFound(_)) => StatusCode::NOT_FOUND,
-        SchedulerError::ModelAlreadyLoaded(_) | SchedulerError::ModelLoading(_) => {
-            StatusCode::CONFLICT
-        }
-        SchedulerError::LoaderUnavailable => StatusCode::NOT_IMPLEMENTED,
-        SchedulerError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
         SchedulerError::QueueFull => StatusCode::TOO_MANY_REQUESTS,
+        SchedulerError::Engine(EngineError::ModelNotFound(_)) => StatusCode::NOT_FOUND,
+        SchedulerError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
+        SchedulerError::InvalidModelSpec(_) => StatusCode::BAD_REQUEST,
+        SchedulerError::ModelAlreadyLoaded(_)
+        | SchedulerError::ModelLoading(_)
+        | SchedulerError::ModelUnloading(_) => StatusCode::CONFLICT,
+        SchedulerError::LoaderUnavailable => StatusCode::NOT_IMPLEMENTED,
         SchedulerError::Cancelled | SchedulerError::Engine(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
 
@@ -921,6 +897,22 @@ mod tests {
             .unwrap();
         assert_eq!(unload_missing.status(), StatusCode::NOT_FOUND);
 
+        let unload_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/models/unload")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "model_name": "   " }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unload_empty.status(), StatusCode::BAD_REQUEST);
+
         // Unconfigured loader returns 501 Not Implemented.
         let no_loader_app = router(AppState::new(
             Arc::new(ModelRegistry::new(SchedulerConfig::default())),
@@ -941,6 +933,59 @@ mod tests {
             .unwrap();
         assert_eq!(unimpl.status(), StatusCode::NOT_IMPLEMENTED);
 
+        registry.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unload_returns_409_conflict_while_model_is_loading() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let mut loader = DummyLoader::new();
+        loader.pause_entered = Some(Arc::clone(&entered));
+        loader.pause_release = Some(Arc::clone(&release));
+
+        let registry = Arc::new(ModelRegistry::with_loader(
+            SchedulerConfig::default(),
+            Arc::new(loader),
+        ));
+        let app = router(AppState::new(Arc::clone(&registry), "slow-model"));
+
+        let load_app = app.clone();
+        let load_task = tokio::spawn(async move {
+            load_app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/models/load")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "source": "slow-model" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+        entered.wait();
+
+        let unload_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/models/unload")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "model_name": "slow-model" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unload_resp.status(), StatusCode::CONFLICT);
+
+        release.wait();
+        let load_resp = load_task.await.unwrap();
+        assert_eq!(load_resp.status(), StatusCode::OK);
         registry.shutdown().await;
     }
 }

@@ -26,7 +26,7 @@ struct SubmittedInfer {
     request_id: String,
     model_name: String,
     prompt: String,
-    backend: Arc<dyn InferenceBackend>,
+    backend: Option<Arc<dyn InferenceBackend>>,
     cancel: CancellationToken,
     token_rx: mpsc::Receiver<Result<TokenEvent, SchedulerError>>,
 }
@@ -64,11 +64,7 @@ impl InferenceGrpcService {
             req.max_tokens as usize
         };
 
-        let backend = self
-            .state
-            .registry
-            .get(&model_name)
-            .map_err(|err| map_grpc_error(SchedulerError::Engine(err)))?;
+        let backend = self.state.registry.get(&model_name).ok();
 
         let cancel = CancellationToken::new();
         let gen_req = GenerationRequest {
@@ -154,19 +150,15 @@ impl InferenceService for InferenceGrpcService {
         &self,
         request: Request<UnloadModelRequest>,
     ) -> Result<Response<UnloadModelResponse>, Status> {
-        let model_name = request.into_inner().model_name.trim().to_string();
-        if model_name.is_empty() {
-            return Err(Status::invalid_argument("model_name must not be empty"));
-        }
-
+        let raw_name = request.into_inner().model_name;
         self.state
             .registry
-            .unload_model(&model_name)
+            .unload_model(&raw_name)
             .await
             .map_err(|err| map_grpc_status(&err))?;
 
         Ok(Response::new(UnloadModelResponse {
-            model_name,
+            model_name: raw_name.trim().to_string(),
             unloaded: true,
         }))
     }
@@ -185,7 +177,8 @@ impl InferenceService for InferenceGrpcService {
         async move {
             let prompt_tokens = submitted
                 .backend
-                .encode(&submitted.prompt)
+                .as_ref()
+                .and_then(|b| b.encode(&submitted.prompt).ok())
                 .map(|ids| ids.len() as u32)
                 .unwrap_or(0);
 
@@ -266,7 +259,9 @@ fn map_grpc_status(err: &SchedulerError) -> Status {
         SchedulerError::ShuttingDown => Status::unavailable(err.to_string()),
         SchedulerError::Cancelled => Status::cancelled(err.to_string()),
         SchedulerError::ModelAlreadyLoaded(_) => Status::already_exists(err.to_string()),
-        SchedulerError::ModelLoading(_) => Status::failed_precondition(err.to_string()),
+        SchedulerError::ModelLoading(_) | SchedulerError::ModelUnloading(_) => {
+            Status::failed_precondition(err.to_string())
+        }
         SchedulerError::LoaderUnavailable => Status::unimplemented(err.to_string()),
         SchedulerError::InvalidModelSpec(_) => Status::invalid_argument(err.to_string()),
         SchedulerError::Engine(_) => Status::internal(err.to_string()),
@@ -523,6 +518,8 @@ mod tests {
 
     #[tokio::test]
     async fn dynamic_load_list_infer_and_unload_rpcs() {
+        let mut loader = DummyLoader::new();
+        loader.fail_source = Some("bad/source".to_string());
         let registry = Arc::new(ModelRegistry::with_loader(
             SchedulerConfig {
                 max_queue_size: 8,
@@ -530,7 +527,7 @@ mod tests {
                 max_queue_delay_ms: 0,
                 continuous_batching: false,
             },
-            Arc::new(DummyLoader::new()),
+            Arc::new(loader),
         ));
         let svc = InferenceGrpcService::new(AppState::new(Arc::clone(&registry), "model-a"));
 
@@ -646,6 +643,23 @@ mod tests {
             .unwrap_err();
         assert_eq!(empty_unload.code(), Code::InvalidArgument);
 
+        let missing_load = svc
+            .load_model(Request::new(LoadModelRequest {
+                model_name: String::new(),
+                source: "bad/source".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(missing_load.code(), Code::NotFound);
+
+        let missing_unload = svc
+            .unload_model(Request::new(UnloadModelRequest {
+                model_name: "does-not-exist".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(missing_unload.code(), Code::NotFound);
+
         // Unconfigured loader returns Unimplemented.
         let no_loader_svc = InferenceGrpcService::new(AppState::new(
             Arc::new(ModelRegistry::new(SchedulerConfig::default())),
@@ -660,6 +674,65 @@ mod tests {
             .unwrap_err();
         assert_eq!(unimpl.code(), Code::Unimplemented);
 
+        // After shutdown, Infer returns Unavailable (matching HTTP 503).
+        registry.shutdown().await;
+        let shutting_down = svc
+            .infer(Request::new(InferRequest {
+                request_id: "sd".into(),
+                model_name: "model-a".into(),
+                prompt: "hi".into(),
+                max_tokens: 4,
+                temperature: 0.0,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(shutting_down.code(), Code::Unavailable);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grpc_load_and_unload_return_failed_precondition_while_loading() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let mut loader = DummyLoader::new();
+        loader.pause_entered = Some(Arc::clone(&entered));
+        loader.pause_release = Some(Arc::clone(&release));
+
+        let registry = Arc::new(ModelRegistry::with_loader(
+            SchedulerConfig::default(),
+            Arc::new(loader),
+        ));
+        let svc = InferenceGrpcService::new(AppState::new(Arc::clone(&registry), "slow-model"));
+
+        let svc_load = svc.clone();
+        let load_task = tokio::spawn(async move {
+            svc_load
+                .load_model(Request::new(LoadModelRequest {
+                    model_name: String::new(),
+                    source: "slow-model".into(),
+                }))
+                .await
+        });
+        entered.wait();
+
+        let dup_loading = svc
+            .load_model(Request::new(LoadModelRequest {
+                model_name: String::new(),
+                source: "slow-model".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(dup_loading.code(), Code::FailedPrecondition);
+
+        let unload_loading = svc
+            .unload_model(Request::new(UnloadModelRequest {
+                model_name: "slow-model".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(unload_loading.code(), Code::FailedPrecondition);
+
+        release.wait();
+        load_task.await.unwrap().unwrap();
         registry.shutdown().await;
     }
 }

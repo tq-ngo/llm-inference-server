@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use engine::{EngineError, GenerationRequest, InferenceBackend, TokenEvent};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 pub use worker::SchedulerWorker;
@@ -53,6 +53,9 @@ pub enum SchedulerError {
     #[error("model is currently loading: {0}")]
     ModelLoading(String),
 
+    #[error("model is currently unloading: {0}")]
+    ModelUnloading(String),
+
     #[error("dynamic model loading is not configured")]
     LoaderUnavailable,
 
@@ -68,6 +71,7 @@ pub enum SchedulerError {
 pub enum ModelState {
     Loading,
     Ready,
+    Unloading,
 }
 
 /// Snapshot of a model's name and current lifecycle state.
@@ -171,6 +175,7 @@ struct ModelSlot {
 enum ModelEntry {
     Loading,
     Ready(ModelSlot),
+    Unloading(watch::Receiver<bool>),
 }
 
 struct RegistryState {
@@ -210,14 +215,14 @@ pub fn derive_model_name(source: &str) -> String {
 
 /// RAII guard that removes a `ModelEntry::Loading` placeholder if `load_model` fails,
 /// panics, or its future is cancelled before transitioning to `Ready`.
-struct LoadingGuard<'a> {
-    state: &'a RwLock<RegistryState>,
+struct LoadingGuard {
+    state: Arc<RwLock<RegistryState>>,
     model_name: String,
     armed: bool,
 }
 
-impl<'a> LoadingGuard<'a> {
-    fn new(state: &'a RwLock<RegistryState>, model_name: String) -> Self {
+impl LoadingGuard {
+    fn new(state: Arc<RwLock<RegistryState>>, model_name: String) -> Self {
         Self {
             state,
             model_name,
@@ -230,7 +235,7 @@ impl<'a> LoadingGuard<'a> {
     }
 }
 
-impl Drop for LoadingGuard<'_> {
+impl Drop for LoadingGuard {
     fn drop(&mut self) {
         if self.armed {
             if let Ok(mut state) = self.state.write() {
@@ -250,35 +255,55 @@ impl Drop for LoadingGuard<'_> {
 pub struct ModelRegistry {
     config: SchedulerConfig,
     loader: Option<Arc<dyn ModelLoader>>,
-    state: RwLock<RegistryState>,
+    state: Arc<RwLock<RegistryState>>,
 }
 
 impl ModelRegistry {
     /// Create an empty multi-model registry using `config` for every registered model's
     /// bounded queue and worker loop.
     pub fn new(config: SchedulerConfig) -> Self {
-        metrics::gauge!("llm_loaded_models").increment(0.0);
-        Self {
-            config,
-            loader: None,
-            state: RwLock::new(RegistryState {
-                models: HashMap::new(),
-                shutting_down: false,
-            }),
-        }
+        Self::with_optional_loader(config, None)
     }
 
     /// Create an empty multi-model registry configured with a dynamic [`ModelLoader`].
     pub fn with_loader(config: SchedulerConfig, loader: Arc<dyn ModelLoader>) -> Self {
+        Self::with_optional_loader(config, Some(loader))
+    }
+
+    fn with_optional_loader(config: SchedulerConfig, loader: Option<Arc<dyn ModelLoader>>) -> Self {
         metrics::gauge!("llm_loaded_models").increment(0.0);
         Self {
             config,
-            loader: Some(loader),
-            state: RwLock::new(RegistryState {
+            loader,
+            state: Arc::new(RwLock::new(RegistryState {
                 models: HashMap::new(),
                 shutting_down: false,
-            }),
+            })),
         }
+    }
+
+    fn insert_ready_slot(
+        &self,
+        state: &mut RegistryState,
+        model_name: String,
+        backend: Arc<dyn InferenceBackend>,
+    ) {
+        let (scheduler, rx) = SchedulerHandle::new(&self.config);
+        let worker = SchedulerWorker::spawn_for_model(
+            rx,
+            model_name.clone(),
+            Arc::clone(&backend),
+            self.config.clone(),
+        );
+        state.models.insert(
+            model_name,
+            ModelEntry::Ready(ModelSlot {
+                backend,
+                scheduler,
+                worker,
+                _loaded_guard: LoadedModelGuard::new(),
+            }),
+        );
     }
 
     /// Dynamically load a model from `source` using the configured [`ModelLoader`],
@@ -325,6 +350,9 @@ impl ModelRegistry {
                 Some(ModelEntry::Loading) => {
                     return Err(SchedulerError::ModelLoading(target_name));
                 }
+                Some(ModelEntry::Unloading(_)) => {
+                    return Err(SchedulerError::ModelUnloading(target_name));
+                }
                 None => {
                     state
                         .models
@@ -333,7 +361,7 @@ impl ModelRegistry {
             }
         }
 
-        let mut guard = LoadingGuard::new(&self.state, target_name.clone());
+        let mut guard = LoadingGuard::new(Arc::clone(&self.state), target_name.clone());
 
         let load_name = target_name.clone();
         let load_source = trimmed_source;
@@ -351,22 +379,7 @@ impl ModelRegistry {
                 return Err(SchedulerError::ShuttingDown);
             }
 
-            let (scheduler, rx) = SchedulerHandle::new(&self.config);
-            let worker = SchedulerWorker::spawn_for_model(
-                rx,
-                target_name.clone(),
-                Arc::clone(&backend),
-                self.config.clone(),
-            );
-            state.models.insert(
-                target_name.clone(),
-                ModelEntry::Ready(ModelSlot {
-                    backend,
-                    scheduler,
-                    worker,
-                    _loaded_guard: LoadedModelGuard::new(),
-                }),
-            );
+            self.insert_ready_slot(&mut state, target_name.clone(), backend);
             guard.disarm();
         }
 
@@ -375,22 +388,46 @@ impl ModelRegistry {
 
     /// Unload a ready model: immediately stop routing new requests to it, close its
     /// queue, and await its worker until in-flight and queued requests drain and weights drop.
+    ///
+    /// Drain runs on a spawned task so cancelling the caller's future mid-unload still
+    /// drains the worker cleanly, keeps `llm_loaded_models` accurate until weights drop,
+    /// prevents duplicate reloads during drain, and lets [`Self::shutdown`] await completion.
     pub async fn unload_model(&self, model_name: &str) -> Result<(), SchedulerError> {
-        let slot = {
+        let trimmed = model_name.trim();
+        if trimmed.is_empty() {
+            return Err(SchedulerError::InvalidModelSpec(
+                "model name must not be empty".to_string(),
+            ));
+        }
+        let target_name = trimmed.to_string();
+
+        let (slot, done_tx, mut done_rx) = {
             let mut state = self.state.write().expect("model registry lock poisoned");
-            match state.models.get(model_name) {
+            if state.shutting_down {
+                return Err(SchedulerError::ShuttingDown);
+            }
+            match state.models.get(&target_name) {
                 None => {
                     return Err(SchedulerError::Engine(EngineError::ModelNotFound(
-                        model_name.to_string(),
+                        target_name,
                     )));
                 }
                 Some(ModelEntry::Loading) => {
-                    return Err(SchedulerError::ModelLoading(model_name.to_string()));
+                    return Err(SchedulerError::ModelLoading(target_name));
                 }
-                Some(ModelEntry::Ready(_)) => match state.models.remove(model_name) {
-                    Some(ModelEntry::Ready(slot)) => slot,
-                    _ => unreachable!("checked Ready above"),
-                },
+                Some(ModelEntry::Unloading(_)) => {
+                    return Err(SchedulerError::ModelUnloading(target_name));
+                }
+                Some(ModelEntry::Ready(_)) => {
+                    let (done_tx, done_rx) = watch::channel(false);
+                    let entry = state
+                        .models
+                        .insert(target_name.clone(), ModelEntry::Unloading(done_rx.clone()));
+                    match entry {
+                        Some(ModelEntry::Ready(slot)) => (slot, done_tx, done_rx),
+                        _ => unreachable!("checked Ready above"),
+                    }
+                }
             }
         };
 
@@ -401,13 +438,28 @@ impl ModelRegistry {
             _loaded_guard,
         } = slot;
 
-        // Closing the channel lets the per-model worker drain remaining requests and exit.
+        // Close the queue immediately so the worker begins draining without waiting on the task poll.
         drop(scheduler);
-        if let Err(err) = worker.await {
-            tracing::error!(model = %model_name, error = %err, "scheduler worker failed during unload");
-        }
-        drop(backend);
-        drop(_loaded_guard);
+
+        let drain_state = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            if let Err(err) = worker.await {
+                tracing::error!(model = %target_name, error = %err, "scheduler worker failed during unload");
+            }
+            drop(backend);
+            drop(_loaded_guard);
+            if let Ok(mut state) = drain_state.write() {
+                if matches!(
+                    state.models.get(&target_name),
+                    Some(ModelEntry::Unloading(_))
+                ) {
+                    state.models.remove(&target_name);
+                }
+            }
+            let _ = done_tx.send(true);
+        });
+
+        let _ = done_rx.wait_for(|&done| done).await;
         Ok(())
     }
 
@@ -431,25 +483,13 @@ impl ModelRegistry {
             Some(ModelEntry::Loading) => {
                 return Err(SchedulerError::ModelLoading(model_name));
             }
+            Some(ModelEntry::Unloading(_)) => {
+                return Err(SchedulerError::ModelUnloading(model_name));
+            }
             None => {}
         }
 
-        let (scheduler, rx) = SchedulerHandle::new(&self.config);
-        let worker = SchedulerWorker::spawn_for_model(
-            rx,
-            model_name.clone(),
-            Arc::clone(&backend),
-            self.config.clone(),
-        );
-        state.models.insert(
-            model_name,
-            ModelEntry::Ready(ModelSlot {
-                backend,
-                scheduler,
-                worker,
-                _loaded_guard: LoadedModelGuard::new(),
-            }),
-        );
+        self.insert_ready_slot(&mut state, model_name, backend);
         Ok(())
     }
 
@@ -479,6 +519,7 @@ impl ModelRegistry {
                 state: match entry {
                     ModelEntry::Loading => ModelState::Loading,
                     ModelEntry::Ready(_) => ModelState::Ready,
+                    ModelEntry::Unloading(_) => ModelState::Unloading,
                 },
             })
             .collect();
@@ -505,9 +546,9 @@ impl ModelRegistry {
     }
 
     /// Stop accepting new requests/loads, close every model queue, and await all workers
-    /// until in-flight and queued requests drain cleanly.
+    /// (including any models already mid-unload) until in-flight and queued requests drain cleanly.
     pub async fn shutdown(&self) {
-        let slots: Vec<(String, ModelSlot)> = {
+        let (slots, unloading_waiters): (Vec<(String, ModelSlot)>, Vec<watch::Receiver<bool>>) = {
             let mut state = self.state.write().expect("model registry lock poisoned");
             state.shutting_down = true;
             let ready_names: Vec<String> = state
@@ -516,13 +557,21 @@ impl ModelRegistry {
                 .filter(|(_, entry)| matches!(entry, ModelEntry::Ready(_)))
                 .map(|(name, _)| name.clone())
                 .collect();
+            let waiters: Vec<watch::Receiver<bool>> = state
+                .models
+                .values()
+                .filter_map(|entry| match entry {
+                    ModelEntry::Unloading(rx) => Some(rx.clone()),
+                    _ => None,
+                })
+                .collect();
             let mut drained = Vec::with_capacity(ready_names.len());
             for name in ready_names {
                 if let Some(ModelEntry::Ready(slot)) = state.models.remove(&name) {
                     drained.push((name, slot));
                 }
             }
-            drained
+            (drained, waiters)
         };
 
         // Close all queues first so every model worker drains concurrently.
@@ -544,6 +593,10 @@ impl ModelRegistry {
             }
             drop(backend);
             drop(loaded_guard);
+        }
+
+        for mut rx in unloading_waiters {
+            let _ = rx.wait_for(|&done| done).await;
         }
     }
 }

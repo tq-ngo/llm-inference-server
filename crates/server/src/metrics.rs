@@ -56,6 +56,7 @@ impl Outcome {
             SchedulerError::Cancelled => Self::Cancelled,
             SchedulerError::ModelAlreadyLoaded(_)
             | SchedulerError::ModelLoading(_)
+            | SchedulerError::ModelUnloading(_)
             | SchedulerError::LoaderUnavailable
             | SchedulerError::InvalidModelSpec(_)
             | SchedulerError::Engine(_) => Self::Error,

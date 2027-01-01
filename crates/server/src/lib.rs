@@ -293,11 +293,17 @@ pub(crate) mod test_support {
 
     pub struct DummyLoader {
         pub fail_source: Option<String>,
+        pub pause_entered: Option<Arc<Barrier>>,
+        pub pause_release: Option<Arc<Barrier>>,
     }
 
     impl DummyLoader {
         pub fn new() -> Self {
-            Self { fail_source: None }
+            Self {
+                fail_source: None,
+                pause_entered: None,
+                pause_release: None,
+            }
         }
     }
 
@@ -307,6 +313,12 @@ pub(crate) mod test_support {
             model_name: &str,
             source: &str,
         ) -> Result<Arc<dyn InferenceBackend>, EngineError> {
+            if let Some(entered) = &self.pause_entered {
+                entered.wait();
+            }
+            if let Some(release) = &self.pause_release {
+                release.wait();
+            }
             if self.fail_source.as_deref() == Some(source) {
                 return Err(EngineError::ModelNotFound(format!(
                     "source not found: {source}"

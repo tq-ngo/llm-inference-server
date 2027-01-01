@@ -569,3 +569,150 @@ async fn guards_against_duplicate_concurrent_and_failed_loads() {
 
     registry.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rolls_back_loading_state_on_panic_and_future_cancellation() {
+    let cancel_entered = Arc::new(Barrier::new(2));
+    let cancel_release = Arc::new(Barrier::new(2));
+    let entered_c = Arc::clone(&cancel_entered);
+    let release_c = Arc::clone(&cancel_release);
+
+    let loader = Arc::new(ClosureLoader {
+        load_fn: Box::new(move |model_name, source| {
+            if source == "panic-src" {
+                panic!("simulated loader panic");
+            }
+            if source == "slow-src" {
+                entered_c.wait();
+                release_c.wait();
+            }
+            Ok(Arc::new(TaggedBackend::new(model_name, &["ok"])))
+        }),
+    });
+    let registry = Arc::new(ModelRegistry::with_loader(
+        SchedulerConfig::default(),
+        loader,
+    ));
+
+    // 1. Loader panic rolls back Loading placeholder cleanly.
+    let panic_err = registry
+        .load_model(Some("panic-model".into()), "panic-src".into())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        panic_err,
+        SchedulerError::Engine(EngineError::Inference(ref msg)) if msg.contains("panicked")
+    ));
+    assert!(registry.list_models().is_empty());
+
+    // 2. Aborting/cancelling load_model mid-flight rolls back Loading placeholder via RAII Drop.
+    let reg_slow = Arc::clone(&registry);
+    let handle = tokio::spawn(async move {
+        reg_slow
+            .load_model(Some("slow-model".into()), "slow-src".into())
+            .await
+    });
+    cancel_entered.wait();
+    handle.abort();
+    let _ = handle.await;
+    assert!(
+        registry.list_models().is_empty(),
+        "LoadingGuard must remove Loading placeholder when load_model future is cancelled"
+    );
+
+    // Release the background blocking thread cleanly and verify the model name can be loaded now.
+    cancel_release.wait();
+    let loaded = registry
+        .load_model(Some("slow-model".into()), "fast-src".into())
+        .await
+        .unwrap();
+    assert_eq!(loaded, "slow-model");
+
+    registry.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unloading_blocks_duplicate_reload_and_shutdown_awaits_draining_workers() {
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let dropped = Arc::new(AtomicBool::new(false));
+
+    let loader = Arc::new(ClosureLoader {
+        load_fn: Box::new(|model_name, _source| {
+            Ok(Arc::new(TaggedBackend::new(model_name, &["ok"])))
+        }),
+    });
+    let registry = Arc::new(ModelRegistry::with_loader(
+        SchedulerConfig {
+            max_queue_size: 4,
+            max_batch_size: 1,
+            max_queue_delay_ms: 0,
+            continuous_batching: false,
+        },
+        loader,
+    ));
+
+    registry
+        .register(Arc::new(BlockingBackend {
+            model_name: "drain-model".into(),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            dropped: Arc::clone(&dropped),
+        }))
+        .unwrap();
+
+    // Hold a request in-flight inside generate().
+    let mut rx = registry
+        .submit(
+            make_request("r1", "drain-model", 2),
+            CancellationToken::new(),
+        )
+        .unwrap();
+    entered.wait();
+    assert_eq!(rx.recv().await.unwrap().unwrap().text, "part1");
+
+    // Start unload_model, then cancel/abort the caller's unload future mid-drain.
+    let reg_u = Arc::clone(&registry);
+    let unload_handle = tokio::spawn(async move { reg_u.unload_model("drain-model").await });
+    while registry.is_ready("drain-model") {
+        tokio::task::yield_now().await;
+    }
+    unload_handle.abort();
+    let _ = unload_handle.await;
+
+    // While still draining: list_models reports Unloading, duplicate reload returns ModelUnloading,
+    // and weights are still resident.
+    let listed = registry.list_models();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, ModelState::Unloading);
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    let reload_err = registry
+        .load_model(Some("drain-model".into()), "any".into())
+        .await
+        .unwrap_err();
+    assert!(matches!(reload_err, SchedulerError::ModelUnloading(_)));
+
+    // Start shutdown() while the cancelled unload is still draining; shutdown must wait for it.
+    let reg_sd = Arc::clone(&registry);
+    let shutdown_task = tokio::spawn(async move { reg_sd.shutdown().await });
+
+    // Once shutdown begins, unload_model returns ShuttingDown.
+    while !matches!(
+        registry.unload_model("other").await,
+        Err(SchedulerError::ShuttingDown)
+    ) {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(!shutdown_task.is_finished());
+
+    // Release the in-flight request -> drain finishes -> backend drops -> shutdown completes.
+    release.wait();
+    assert_eq!(rx.recv().await.unwrap().unwrap().text, "part2");
+    assert!(rx.recv().await.is_none());
+
+    shutdown_task.await.unwrap();
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(registry.list_models().is_empty());
+}
