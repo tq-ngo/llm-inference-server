@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use engine::{FinishReason, TokenEvent};
 use futures::Stream;
 use metrics_exporter_prometheus::PrometheusHandle;
-use scheduler::{ModelRegistry, SchedulerError, SchedulerHandle};
+use scheduler::{ModelRegistry, SchedulerError};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::Span;
@@ -20,20 +20,14 @@ pub const DEFAULT_MAX_TOKENS: usize = 64;
 /// Shared application state wired to both the HTTP/SSE and gRPC servers.
 #[derive(Clone)]
 pub struct AppState {
-    pub scheduler: SchedulerHandle,
     pub registry: Arc<ModelRegistry>,
     pub default_model: String,
     pub metrics: Option<PrometheusHandle>,
 }
 
 impl AppState {
-    pub fn new(
-        scheduler: SchedulerHandle,
-        registry: Arc<ModelRegistry>,
-        default_model: impl Into<String>,
-    ) -> Self {
+    pub fn new(registry: Arc<ModelRegistry>, default_model: impl Into<String>) -> Self {
         Self {
-            scheduler,
             registry,
             default_model: default_model.into(),
             metrics: None,
@@ -194,17 +188,54 @@ pub(crate) fn finish_reason_as_str(reason: FinishReason) -> &'static str {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::sync::{Arc, Barrier, Mutex};
+
     use engine::{EngineError, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
+    use scheduler::ModelLoader;
 
     pub struct DummyBackend {
         name: String,
+        events: Vec<TokenEvent>,
+        entered: Option<Arc<Barrier>>,
+        release: Option<Arc<Barrier>>,
+        cancelled_seen: Arc<std::sync::atomic::AtomicBool>,
+        last_request: Arc<Mutex<Option<GenerationRequest>>>,
     }
 
     impl DummyBackend {
         pub fn new(name: &str) -> Self {
             Self {
                 name: name.to_string(),
+                events: vec![TokenEvent {
+                    token_id: 1,
+                    text: format!("{name}:ok"),
+                    is_final: true,
+                    finish_reason: Some(FinishReason::Stop),
+                }],
+                entered: None,
+                release: None,
+                cancelled_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                last_request: Arc::new(Mutex::new(None)),
             }
+        }
+
+        pub fn with_events(mut self, events: Vec<TokenEvent>) -> Self {
+            self.events = events;
+            self
+        }
+
+        pub fn with_barriers(mut self, entered: Arc<Barrier>, release: Arc<Barrier>) -> Self {
+            self.entered = Some(entered);
+            self.release = Some(release);
+            self
+        }
+
+        pub fn cancelled_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+            Arc::clone(&self.cancelled_seen)
+        }
+
+        pub fn last_request(&self) -> Arc<Mutex<Option<GenerationRequest>>> {
+            Arc::clone(&self.last_request)
         }
     }
 
@@ -224,11 +255,64 @@ pub(crate) mod test_support {
 
         fn generate(
             &self,
-            _request: &GenerationRequest,
-            _is_cancelled: &(dyn Fn() -> bool + Sync),
-            _on_token: &mut dyn FnMut(TokenEvent),
+            request: &GenerationRequest,
+            is_cancelled: &(dyn Fn() -> bool + Sync),
+            on_token: &mut dyn FnMut(TokenEvent),
         ) -> Result<FinishReason, EngineError> {
-            Ok(FinishReason::Stop)
+            *self.last_request.lock().unwrap() = Some(request.clone());
+
+            if let Some(entered) = &self.entered {
+                entered.wait();
+            }
+
+            let mut finish_reason = FinishReason::Stop;
+            for (idx, ev) in self.events.iter().enumerate() {
+                if is_cancelled() {
+                    self.cancelled_seen
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(FinishReason::Cancelled);
+                }
+                if let Some(reason) = ev.finish_reason {
+                    finish_reason = reason;
+                }
+                on_token(ev.clone());
+                if idx == 0 {
+                    if let Some(release) = &self.release {
+                        release.wait();
+                    }
+                }
+            }
+            if is_cancelled() {
+                self.cancelled_seen
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(FinishReason::Cancelled);
+            }
+            Ok(finish_reason)
+        }
+    }
+
+    pub struct DummyLoader {
+        pub fail_source: Option<String>,
+    }
+
+    impl DummyLoader {
+        pub fn new() -> Self {
+            Self { fail_source: None }
+        }
+    }
+
+    impl ModelLoader for DummyLoader {
+        fn load(
+            &self,
+            model_name: &str,
+            source: &str,
+        ) -> Result<Arc<dyn InferenceBackend>, EngineError> {
+            if self.fail_source.as_deref() == Some(source) {
+                return Err(EngineError::ModelNotFound(format!(
+                    "source not found: {source}"
+                )));
+            }
+            Ok(Arc::new(DummyBackend::new(model_name)))
         }
     }
 }

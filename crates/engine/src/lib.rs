@@ -2,6 +2,7 @@ mod continuous;
 mod qwen2;
 mod qwen2_model;
 
+pub use candle_core::Device;
 pub use qwen2::{select_dtype, Qwen2Backend, QWEN2_STOP_TOKEN_IDS};
 
 use serde::{Deserialize, Serialize};

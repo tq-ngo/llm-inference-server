@@ -9,7 +9,7 @@ use engine::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::{ModelRegistry, ScheduledRequest, SchedulerConfig, SchedulerError};
+use crate::{ScheduledRequest, SchedulerConfig, SchedulerError};
 
 /// RAII guard that keeps `llm_active_requests` balanced even on early returns or panics.
 struct ActiveBatchGuard {
@@ -72,17 +72,17 @@ fn record_token_metrics(
 pub struct SchedulerWorker;
 
 impl SchedulerWorker {
-    /// Spawn a FIFO (`max_batch_size = 1`) scheduler worker loop on the Tokio runtime.
+    /// Spawn a FIFO (`max_batch_size = 1`) scheduler worker loop for a single backend.
     ///
     /// The worker drains all queued and in-flight requests once all
     /// [`crate::SchedulerHandle`] clones are dropped, then exits cleanly.
     pub fn spawn(
         rx: mpsc::Receiver<ScheduledRequest>,
-        registry: Arc<ModelRegistry>,
+        backend: Arc<dyn InferenceBackend>,
     ) -> tokio::task::JoinHandle<()> {
         Self::spawn_with_config(
             rx,
-            registry,
+            backend,
             SchedulerConfig {
                 max_batch_size: 1,
                 max_queue_delay_ms: 0,
@@ -91,14 +91,27 @@ impl SchedulerWorker {
         )
     }
 
-    /// Spawn a scheduler worker configured with `max_batch_size` and `max_queue_delay_ms`.
+    /// Spawn a scheduler worker for a single backend configured with `config`.
     ///
-    /// When `max_batch_size > 1`, the worker collects up to `max_batch_size` ready requests
-    /// within `max_queue_delay_ms` and dispatches them together via
+    /// When `config.continuous_batching` is enabled, runs an iteration-level loop with a
+    /// dedicated [`ContinuousSession`]. Otherwise collects up to `max_batch_size` ready
+    /// requests within `max_queue_delay_ms` and dispatches them via
     /// [`InferenceBackend::generate_batch`].
     pub fn spawn_with_config(
+        rx: mpsc::Receiver<ScheduledRequest>,
+        backend: Arc<dyn InferenceBackend>,
+        config: SchedulerConfig,
+    ) -> tokio::task::JoinHandle<()> {
+        let model_name = backend.model_name().to_string();
+        Self::spawn_for_model(rx, model_name, backend, config)
+    }
+
+    /// Spawn a per-model worker keyed by an explicit registered `model_name` (which may be
+    /// an alias distinct from `backend.model_name()`).
+    pub(crate) fn spawn_for_model(
         mut rx: mpsc::Receiver<ScheduledRequest>,
-        registry: Arc<ModelRegistry>,
+        model_name: String,
+        backend: Arc<dyn InferenceBackend>,
         config: SchedulerConfig,
     ) -> tokio::task::JoinHandle<()> {
         metrics::gauge!("llm_queue_depth").increment(0.0);
@@ -110,20 +123,20 @@ impl SchedulerWorker {
 
         tokio::spawn(async move {
             if continuous_batching {
-                Self::run_continuous_loop(&mut rx, &registry, max_batch_size).await;
+                Self::run_continuous_loop(&mut rx, &model_name, &backend, max_batch_size).await;
             } else {
-                while let Some((backend, batch)) =
-                    Self::collect_batch(&mut rx, &registry, max_batch_size, max_queue_delay).await
+                while let Some(batch) =
+                    Self::collect_batch(&mut rx, &model_name, max_batch_size, max_queue_delay).await
                 {
-                    Self::process_batch(backend, batch).await;
+                    Self::process_batch(Arc::clone(&backend), batch).await;
                 }
             }
-            tracing::info!("scheduler worker drained and exited");
+            tracing::info!(model = %model_name, "scheduler worker drained and exited");
         })
     }
 
     async fn admit_continuous_request(
-        backend: Arc<dyn InferenceBackend>,
+        backend: &Arc<dyn InferenceBackend>,
         prepared: PreparedRequest,
         session: &mut Option<Box<dyn ContinuousSession>>,
         active: &mut HashMap<SequenceId, ActiveContinuousRequest>,
@@ -193,7 +206,8 @@ impl SchedulerWorker {
 
     async fn run_continuous_loop(
         rx: &mut mpsc::Receiver<ScheduledRequest>,
-        registry: &ModelRegistry,
+        expected_model: &str,
+        backend: &Arc<dyn InferenceBackend>,
         max_batch_size: usize,
     ) {
         let mut session: Option<Box<dyn ContinuousSession>> = None;
@@ -220,8 +234,8 @@ impl SchedulerWorker {
                 }
                 match rx.recv().await {
                     Some(scheduled) => {
-                        if let Some((backend, prepared)) =
-                            Self::prepare_request(scheduled, registry).await
+                        if let Some(prepared) =
+                            Self::prepare_request(scheduled, expected_model).await
                         {
                             Self::admit_continuous_request(
                                 backend,
@@ -240,8 +254,8 @@ impl SchedulerWorker {
             while active.len() < max_batch_size && !queue_closed {
                 match rx.try_recv() {
                     Ok(scheduled) => {
-                        if let Some((backend, prepared)) =
-                            Self::prepare_request(scheduled, registry).await
+                        if let Some(prepared) =
+                            Self::prepare_request(scheduled, expected_model).await
                         {
                             Self::admit_continuous_request(
                                 backend,
@@ -345,8 +359,8 @@ impl SchedulerWorker {
 
     async fn prepare_request(
         scheduled: ScheduledRequest,
-        registry: &ModelRegistry,
-    ) -> Option<(Arc<dyn InferenceBackend>, PreparedRequest)> {
+        expected_model: &str,
+    ) -> Option<PreparedRequest> {
         let ScheduledRequest {
             request,
             cancel,
@@ -370,34 +384,32 @@ impl SchedulerWorker {
             return None;
         }
 
-        let backend = match registry.get(&request.model_name) {
-            Ok(backend) => backend,
-            Err(err) => {
-                let _ = token_tx.send(Err(SchedulerError::Engine(err))).await;
-                return None;
-            }
-        };
+        if request.model_name != expected_model {
+            let _ = token_tx
+                .send(Err(SchedulerError::Engine(EngineError::ModelNotFound(
+                    request.model_name,
+                ))))
+                .await;
+            return None;
+        }
 
-        Some((
-            backend,
-            PreparedRequest {
-                request,
-                cancel,
-                token_tx,
-                submitted_at,
-            },
-        ))
+        Some(PreparedRequest {
+            request,
+            cancel,
+            token_tx,
+            submitted_at,
+        })
     }
 
     async fn collect_batch(
         rx: &mut mpsc::Receiver<ScheduledRequest>,
-        registry: &ModelRegistry,
+        expected_model: &str,
         max_batch_size: usize,
         max_queue_delay: Duration,
-    ) -> Option<(Arc<dyn InferenceBackend>, Vec<PreparedRequest>)> {
-        let (backend, first) = loop {
+    ) -> Option<Vec<PreparedRequest>> {
+        let first = loop {
             let scheduled = rx.recv().await?;
-            if let Some(prepared) = Self::prepare_request(scheduled, registry).await {
+            if let Some(prepared) = Self::prepare_request(scheduled, expected_model).await {
                 break prepared;
             }
         };
@@ -406,18 +418,14 @@ impl SchedulerWorker {
         batch.push(first);
 
         if max_batch_size <= 1 {
-            return Some((backend, batch));
+            return Some(batch);
         }
 
         let deadline = tokio::time::Instant::now() + max_queue_delay;
         while batch.len() < max_batch_size {
             match rx.try_recv() {
                 Ok(scheduled) => {
-                    if let Some((next_backend, prepared)) =
-                        Self::prepare_request(scheduled, registry).await
-                    {
-                        // Single-model registry guarantees all valid requests share one backend.
-                        debug_assert_eq!(next_backend.model_name(), backend.model_name());
+                    if let Some(prepared) = Self::prepare_request(scheduled, expected_model).await {
                         batch.push(prepared);
                     }
                     continue;
@@ -432,10 +440,7 @@ impl SchedulerWorker {
 
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(scheduled)) => {
-                    if let Some((next_backend, prepared)) =
-                        Self::prepare_request(scheduled, registry).await
-                    {
-                        debug_assert_eq!(next_backend.model_name(), backend.model_name());
+                    if let Some(prepared) = Self::prepare_request(scheduled, expected_model).await {
                         batch.push(prepared);
                     }
                 }
@@ -443,7 +448,7 @@ impl SchedulerWorker {
             }
         }
 
-        Some((backend, batch))
+        Some(batch)
     }
 
     async fn process_batch(backend: Arc<dyn InferenceBackend>, batch: Vec<PreparedRequest>) {
@@ -537,7 +542,7 @@ mod tests {
     use engine::{EngineError, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
     use tokio_util::sync::CancellationToken;
 
-    use crate::{ModelRegistry, SchedulerConfig, SchedulerError, SchedulerHandle, SchedulerWorker};
+    use crate::{SchedulerConfig, SchedulerError, SchedulerHandle, SchedulerWorker};
 
     struct StubBackend {
         model_name: String,
@@ -631,23 +636,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn registry_exposes_model_name() {
-        let backend = Arc::new(StubBackend::new("Qwen2.5-0.5B-Instruct", &[]));
-        let registry = ModelRegistry::new(backend);
-        assert_eq!(registry.model_name(), "Qwen2.5-0.5B-Instruct");
-        assert!(registry.is_ready("Qwen2.5-0.5B-Instruct"));
-        assert!(!registry.is_ready("other-model"));
-    }
-
     #[tokio::test]
     async fn streams_tokens_end_to_end_in_fifo_order() {
         let backend = Arc::new(StubBackend::new("qwen-test", &["Hello", " ", "world"]));
         let seen = Arc::clone(&backend.seen_requests);
-        let registry = Arc::new(ModelRegistry::new(backend));
 
         let (handle, rx) = SchedulerHandle::new(&SchedulerConfig::default());
-        let worker = SchedulerWorker::spawn(rx, registry);
+        let worker = SchedulerWorker::spawn(rx, backend);
 
         let mut rx1 = handle
             .submit(
@@ -694,10 +689,9 @@ mod tests {
     #[tokio::test]
     async fn unknown_model_returns_model_not_found_error() {
         let backend = Arc::new(StubBackend::new("qwen-test", &["ok"]));
-        let registry = Arc::new(ModelRegistry::new(backend));
 
         let (handle, rx) = SchedulerHandle::new(&SchedulerConfig::default());
-        let worker = SchedulerWorker::spawn(rx, registry);
+        let worker = SchedulerWorker::spawn(rx, backend);
 
         let mut bad_rx = handle
             .submit(
@@ -735,10 +729,9 @@ mod tests {
     async fn inference_error_is_forwarded_to_client() {
         let mut stub = StubBackend::new("qwen-test", &["unused"]);
         stub.fail_with = Some("oom".to_string());
-        let registry = Arc::new(ModelRegistry::new(Arc::new(stub)));
 
         let (handle, rx) = SchedulerHandle::new(&SchedulerConfig::default());
-        let worker = SchedulerWorker::spawn(rx, registry);
+        let worker = SchedulerWorker::spawn(rx, Arc::new(stub));
 
         let mut token_rx = handle
             .submit(
@@ -765,10 +758,9 @@ mod tests {
     async fn pre_cancelled_request_skips_inference() {
         let backend = Arc::new(StubBackend::new("qwen-test", &["a", "b", "c"]));
         let count = Arc::clone(&backend.generated_count);
-        let registry = Arc::new(ModelRegistry::new(backend));
 
         let (handle, rx) = SchedulerHandle::new(&SchedulerConfig::default());
-        let worker = SchedulerWorker::spawn(rx, registry);
+        let worker = SchedulerWorker::spawn(rx, backend);
 
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -789,10 +781,9 @@ mod tests {
         let mut stub = StubBackend::new("qwen-test", &["t1", "t2", "t3", "t4"]);
         stub.after_first_token = Some(Arc::clone(&barrier));
         let count = Arc::clone(&stub.generated_count);
-        let registry = Arc::new(ModelRegistry::new(Arc::new(stub)));
 
         let (handle, rx) = SchedulerHandle::new(&SchedulerConfig::default());
-        let worker = SchedulerWorker::spawn(rx, registry);
+        let worker = SchedulerWorker::spawn(rx, Arc::new(stub));
 
         let cancel = CancellationToken::new();
         let mut token_rx = handle
@@ -822,10 +813,9 @@ mod tests {
         let mut stub = StubBackend::new("qwen-test", &["t1", "t2", "t3", "t4"]);
         stub.after_first_token = Some(Arc::clone(&barrier));
         let count = Arc::clone(&stub.generated_count);
-        let registry = Arc::new(ModelRegistry::new(Arc::new(stub)));
 
         let (handle, rx) = SchedulerHandle::new(&SchedulerConfig::default());
-        let worker = SchedulerWorker::spawn(rx, registry);
+        let worker = SchedulerWorker::spawn(rx, Arc::new(stub));
 
         let cancel = CancellationToken::new();
         let mut token_rx = handle
@@ -851,10 +841,9 @@ mod tests {
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let mut stub = StubBackend::new("qwen-test", &["a", "b"]);
         stub.after_first_token = Some(Arc::clone(&barrier));
-        let registry = Arc::new(ModelRegistry::new(Arc::new(stub)));
 
         let (handle, rx) = SchedulerHandle::new(&SchedulerConfig::default());
-        let worker = SchedulerWorker::spawn(rx, registry);
+        let worker = SchedulerWorker::spawn(rx, Arc::new(stub));
 
         let mut rx1 = handle
             .submit(
@@ -920,9 +909,8 @@ mod tests {
             }
         }
 
-        let registry = Arc::new(ModelRegistry::new(Arc::new(PanicBackend)));
         let (handle, rx) = SchedulerHandle::new(&SchedulerConfig::default());
-        let worker = SchedulerWorker::spawn(rx, registry);
+        let worker = SchedulerWorker::spawn(rx, Arc::new(PanicBackend));
 
         let mut token_rx = handle
             .submit(

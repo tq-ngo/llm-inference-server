@@ -7,14 +7,14 @@ The project focuses on the **serving, scheduling, and batching plane**—with bo
 
 ```text
 HTTP/SSE (axum :8080) ──┐
-                        ├──► Bounded Queue ──► Scheduler (FIFO | Dynamic | Continuous Batching)
-gRPC    (tonic :8081) ──┘                          │
-                                                   ▼
-                                            ModelRegistry
-                                                   │
-                                                   ▼
-                                      candle Engine (cpu | metal | cuda)
-                                      Stateless Qwen2Model + Per-Sequence KV Cache
+                        ├──► ModelRegistry (per-model routing & dynamic load/unload)
+gRPC    (tonic :8081) ──┘          │
+                                   ▼
+                 Per-Model Bounded Queue ─► SchedulerWorker (FIFO | Dynamic | Continuous)
+                                   │
+                                   ▼
+                      candle Engine (cpu | metal | cuda)
+                      Stateless Qwen2Model + Per-Sequence KV Cache
 ```
 
 See [docs/architecture.md](docs/architecture.md) for the design blueprint and LLM serving glossary, and [docs/benchmarks.md](docs/benchmarks.md) for recorded GCP benchmarks across FIFO, dynamic, and continuous batching.
@@ -25,8 +25,8 @@ See [docs/architecture.md](docs/architecture.md) for the design blueprint and LL
 | --- | --- |
 | `crates/proto` | Protocol Buffers definitions and generated gRPC service code |
 | `crates/engine` | `InferenceBackend`, `ContinuousSession`, stateless `Qwen2Model` with per-sequence KV caches (`cpu`, `metal`, `cuda`) |
-| `crates/scheduler` | Bounded queue, backpressure, cancellation, FIFO / dynamic / continuous batching, `ModelRegistry` |
-| `crates/server` | `axum` HTTP/SSE + `tonic` gRPC servers, `/healthz`, `/readyz`, `/metrics`, graceful shutdown |
+| `crates/scheduler` | Multi-model `ModelRegistry`, per-model bounded queues, backpressure, cancellation, FIFO / dynamic / continuous batching |
+| `crates/server` | `axum` HTTP/SSE + `tonic` gRPC servers, `/v1/models` load/unload endpoints, `/healthz`, `/readyz`, `/metrics`, graceful shutdown |
 | `crates/bench` | Companion load-generator CLI measuring TTFT, ITL, E2E latency, and tokens/sec |
 | `deploy/` | Multi-stage CPU & CUDA Dockerfiles, Docker Compose + Prometheus + Grafana stack, and GCP deployment guide |
 | `docs/` | Architecture notes, Candle technical research, and benchmark logs |
@@ -69,11 +69,8 @@ See [deploy/gcp/README.md](deploy/gcp/README.md) for GCP Compute Engine (CPU, NV
 ## Capabilities
 
 - **Engine:** Pure Rust `candle` runner for `Qwen2.5-0.5B-Instruct` (HF Hub or local directory) with a stateless `Qwen2Model` and per-sequence KV caches (`cpu`, `metal`, `cuda`).
-- **Dual-Protocol Ingress:** HTTP/SSE (`axum`) and gRPC (`tonic`) feeding a shared bounded scheduler queue, with graceful `SIGTERM` drain.
-- **Scheduling & Backpressure:** Bounded queue (`429` / `RESOURCE_EXHAUSTED`), client-disconnect cancellation, FIFO baseline, dynamic batching, and continuous (iteration-level) batching.
-- **Observability & Benchmarking:** Structured `tracing` logs, Prometheus `/metrics` (TTFT, ITL, tokens/sec, queue depth, active requests, batch size), pre-provisioned Grafana dashboard, and `crates/bench` concurrent load generator.
+- **Dual-Protocol Ingress:** HTTP/SSE (`axum`) and gRPC (`tonic`) routing through a multi-model `ModelRegistry`, with graceful `SIGTERM` drain.
+- **Multi-Model Registry:** Per-model bounded queues, batching/continuous sessions, repeatable startup `--model-id`, and dynamic HTTP (`GET /v1/models`, `POST /v1/models/load`, `POST /v1/models/unload`) and gRPC (`ListModels`, `LoadModel`, `UnloadModel`) lifecycle endpoints with graceful drain on unload.
+- **Scheduling & Backpressure:** Per-model bounded queue (`429` / `RESOURCE_EXHAUSTED`), client-disconnect cancellation, FIFO baseline, dynamic batching, and continuous (iteration-level) batching.
+- **Observability & Benchmarking:** Structured `tracing` logs, Prometheus `/metrics` (TTFT, ITL, tokens/sec, queue depth, active requests, batch size, loaded models), pre-provisioned Grafana dashboard, and `crates/bench` concurrent load generator.
 - **CI & Cloud Deployment:** GitHub Actions CI (`rustfmt`, `clippy`, `cargo test --workspace`) with automated GHCR container builds and GCP CPU/CUDA deployment guides.
-
-## Roadmap
-
-- **Multi-Model Registry:** Model repository configuration, dynamic load/unload endpoints, and per-model routing/batching queues.

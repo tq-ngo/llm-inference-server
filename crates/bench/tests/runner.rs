@@ -1,9 +1,9 @@
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use bench::runner::{run_benchmark, BenchConfig, Protocol};
 use engine::{EngineError, FinishReason, GenerationRequest, InferenceBackend, TokenEvent};
-use scheduler::{ModelRegistry, SchedulerConfig, SchedulerHandle, SchedulerWorker};
+use scheduler::{ModelRegistry, SchedulerConfig};
 use server::grpc::InferenceGrpcService;
 use server::{http, AppState};
 use tokio::net::TcpListener;
@@ -13,6 +13,8 @@ struct DeterministicBackend {
     model_name: String,
     tokens: Vec<String>,
     per_token_delay: Duration,
+    entered: Option<Arc<Barrier>>,
+    release: Option<Arc<Barrier>>,
 }
 
 impl InferenceBackend for DeterministicBackend {
@@ -35,6 +37,12 @@ impl InferenceBackend for DeterministicBackend {
         is_cancelled: &(dyn Fn() -> bool + Sync),
         on_token: &mut dyn FnMut(TokenEvent),
     ) -> Result<FinishReason, EngineError> {
+        if let Some(entered) = &self.entered {
+            entered.wait();
+        }
+        if let Some(release) = &self.release {
+            release.wait();
+        }
         let limit = self.tokens.len().min(request.max_tokens);
         for (idx, text) in self.tokens.iter().take(limit).enumerate() {
             if is_cancelled() {
@@ -67,15 +75,18 @@ async fn http_sse_load_runner_collects_tokens_and_latencies() {
         model_name: "qwen-bench".into(),
         tokens: vec!["Hello".into(), " ".into(), "world".into()],
         per_token_delay: Duration::from_millis(2),
+        entered: None,
+        release: None,
     });
-    let registry = Arc::new(ModelRegistry::new(backend));
-    let (scheduler, rx) = SchedulerHandle::new(&SchedulerConfig {
+    let registry = Arc::new(ModelRegistry::new(SchedulerConfig {
         max_queue_size: 32,
-        ..Default::default()
-    });
-    let worker = SchedulerWorker::spawn(rx, Arc::clone(&registry));
+        max_batch_size: 1,
+        max_queue_delay_ms: 0,
+        continuous_batching: false,
+    }));
+    registry.register(backend).unwrap();
 
-    let state = AppState::new(scheduler, registry, "qwen-bench");
+    let state = AppState::new(Arc::clone(&registry), "qwen-bench");
     let app = http::router(state.clone());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -115,7 +126,7 @@ async fn http_sse_load_runner_collects_tokens_and_latencies() {
     shutdown.cancel();
     server_task.await.unwrap();
     drop(state);
-    worker.await.unwrap();
+    registry.shutdown().await;
 }
 
 #[tokio::test]
@@ -124,15 +135,18 @@ async fn grpc_stream_load_runner_collects_tokens_and_latencies() {
         model_name: "qwen-bench".into(),
         tokens: vec!["foo".into(), "bar".into()],
         per_token_delay: Duration::from_millis(2),
+        entered: None,
+        release: None,
     });
-    let registry = Arc::new(ModelRegistry::new(backend));
-    let (scheduler, rx) = SchedulerHandle::new(&SchedulerConfig {
+    let registry = Arc::new(ModelRegistry::new(SchedulerConfig {
         max_queue_size: 32,
-        ..Default::default()
-    });
-    let worker = SchedulerWorker::spawn(rx, Arc::clone(&registry));
+        max_batch_size: 1,
+        max_queue_delay_ms: 0,
+        continuous_batching: false,
+    }));
+    registry.register(backend).unwrap();
 
-    let state = AppState::new(scheduler, registry, "qwen-bench");
+    let state = AppState::new(Arc::clone(&registry), "qwen-bench");
     let svc = InferenceGrpcService::new(state.clone());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -177,23 +191,43 @@ async fn grpc_stream_load_runner_collects_tokens_and_latencies() {
     shutdown.cancel();
     server_task.await.unwrap();
     drop(state);
-    worker.await.unwrap();
+    registry.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_load_runner_counts_rate_limited_responses() {
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
     let backend = Arc::new(DeterministicBackend {
         model_name: "qwen-bench".into(),
         tokens: vec!["x".into()],
         per_token_delay: Duration::ZERO,
+        entered: Some(Arc::clone(&entered)),
+        release: Some(Arc::clone(&release)),
     });
-    let registry = Arc::new(ModelRegistry::new(backend));
-    // Intentionally do NOT spawn a worker, and fill the 1-slot queue so every HTTP request gets 429.
-    let (scheduler, _rx) = SchedulerHandle::new(&SchedulerConfig {
+    let registry = Arc::new(ModelRegistry::new(SchedulerConfig {
         max_queue_size: 1,
-        ..Default::default()
-    });
-    scheduler
+        max_batch_size: 1,
+        max_queue_delay_ms: 0,
+        continuous_batching: false,
+    }));
+    registry.register(backend).unwrap();
+
+    // Hold the worker busy on request 1 and fill the 1-slot queue with request 2 so HTTP gets 429.
+    let mut rx1 = registry
+        .submit(
+            GenerationRequest {
+                request_id: "inflight".into(),
+                model_name: "qwen-bench".into(),
+                prompt: "hi".into(),
+                max_tokens: 1,
+                temperature: 0.0,
+            },
+            CancellationToken::new(),
+        )
+        .unwrap();
+    entered.wait();
+    let mut rx2 = registry
         .submit(
             GenerationRequest {
                 request_id: "occupant".into(),
@@ -206,7 +240,7 @@ async fn http_load_runner_counts_rate_limited_responses() {
         )
         .unwrap();
 
-    let state = AppState::new(scheduler, registry, "qwen-bench");
+    let state = AppState::new(Arc::clone(&registry), "qwen-bench");
     let app = http::router(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -241,4 +275,11 @@ async fn http_load_runner_counts_rate_limited_responses() {
 
     shutdown.cancel();
     server_task.await.unwrap();
+
+    release.wait();
+    while rx1.recv().await.is_some() {}
+    entered.wait();
+    release.wait();
+    while rx2.recv().await.is_some() {}
+    registry.shutdown().await;
 }

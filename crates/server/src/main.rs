@@ -1,11 +1,10 @@
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
-use engine::Qwen2Backend;
-use scheduler::{ModelRegistry, SchedulerConfig, SchedulerHandle, SchedulerWorker};
+use engine::{EngineError, InferenceBackend, Qwen2Backend};
+use scheduler::{ModelLoader, ModelRegistry, SchedulerConfig};
 use server::grpc::InferenceGrpcService;
 use server::{http, AppState};
 use tokio::net::TcpListener;
@@ -27,11 +26,11 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:8081")]
     grpc_addr: SocketAddr,
 
-    /// Hugging Face model ID or local path
+    /// Hugging Face model ID or local path (repeatable to preload multiple models)
     #[arg(long, default_value = "Qwen/Qwen2.5-0.5B-Instruct")]
-    model_id: String,
+    model_id: Vec<String>,
 
-    /// Maximum number of requests waiting in the bounded scheduler queue
+    /// Maximum number of requests waiting in each model's bounded scheduler queue
     #[arg(long, default_value_t = 64)]
     max_queue_size: usize,
 
@@ -49,6 +48,21 @@ struct Args {
     continuous_batching: bool,
 }
 
+struct Qwen2ModelLoader {
+    device: engine::Device,
+}
+
+impl ModelLoader for Qwen2ModelLoader {
+    fn load(
+        &self,
+        model_name: &str,
+        source: &str,
+    ) -> Result<Arc<dyn InferenceBackend>, EngineError> {
+        let backend = Qwen2Backend::from_source(model_name, source, self.device.clone())?;
+        Ok(Arc::new(backend))
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -63,34 +77,17 @@ async fn main() -> anyhow::Result<()> {
     info!(
         http_addr = %args.http_addr,
         grpc_addr = %args.grpc_addr,
-        model_id = %args.model_id,
+        model_ids = ?args.model_id,
         max_queue_size = args.max_queue_size,
         max_batch_size = args.max_batch_size,
         max_queue_delay_ms = args.max_queue_delay_ms,
         continuous_batching = args.continuous_batching,
         device = ?device,
-        "loading model"
+        "starting model registry"
     );
 
-    let model_id = args.model_id.clone();
-    let backend = tokio::task::spawn_blocking(move || {
-        let local_path = Path::new(&model_id);
-        if local_path.is_dir() {
-            let model_name = local_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&model_id);
-            Qwen2Backend::from_local_dir(model_name, local_path, device)
-        } else {
-            Qwen2Backend::from_hf(&model_id, device)
-        }
-    })
-    .await
-    .context("model loader task panicked")?
-    .context("failed to load Qwen2 backend")?;
-
-    let registry = Arc::new(ModelRegistry::new(Arc::new(backend)));
-    let default_model = registry.model_name().to_string();
+    let metrics_handle = server::metrics::init_prometheus_recorder()
+        .context("failed to install Prometheus metrics recorder")?;
 
     let scheduler_config = SchedulerConfig {
         max_queue_size: args.max_queue_size,
@@ -98,14 +95,22 @@ async fn main() -> anyhow::Result<()> {
         max_queue_delay_ms: args.max_queue_delay_ms,
         continuous_batching: args.continuous_batching,
     };
-    let (scheduler, rx) = SchedulerHandle::new(&scheduler_config);
-    let worker_handle =
-        SchedulerWorker::spawn_with_config(rx, Arc::clone(&registry), scheduler_config);
+    let loader = Arc::new(Qwen2ModelLoader { device });
+    let registry = Arc::new(ModelRegistry::with_loader(scheduler_config, loader));
 
-    let metrics_handle = server::metrics::init_prometheus_recorder()
-        .context("failed to install Prometheus metrics recorder")?;
+    let mut default_model = String::new();
+    for source in args.model_id {
+        let loaded_name = registry
+            .load_model(None, source.clone())
+            .await
+            .with_context(|| format!("failed to load startup model {source}"))?;
+        info!(model = %loaded_name, source = %source, "startup model ready");
+        if default_model.is_empty() {
+            default_model = loaded_name;
+        }
+    }
 
-    let state = AppState::new(scheduler, registry, default_model).with_metrics(metrics_handle);
+    let state = AppState::new(Arc::clone(&registry), default_model).with_metrics(metrics_handle);
     let http_router = http::router(state.clone());
     let grpc_service = InferenceGrpcService::new(state.clone());
 
@@ -154,12 +159,8 @@ async fn main() -> anyhow::Result<()> {
     let serve_result = tokio::try_join!(http_server, grpc_server);
     signal_task.abort();
 
-    // Drop the final SchedulerHandle clones so the worker channel closes and drains cleanly.
     drop(state);
-
-    if let Err(err) = worker_handle.await {
-        error!(error = %err, "scheduler worker task failed during shutdown");
-    }
+    registry.shutdown().await;
 
     serve_result?;
     info!("LLM Inference Server stopped cleanly");

@@ -5,8 +5,9 @@ use engine::{EngineError, GenerationRequest, InferenceBackend, TokenEvent};
 use futures::{Stream, StreamExt};
 use proto::inference::v1::inference_service_server::{InferenceService, InferenceServiceServer};
 use proto::inference::v1::{
-    InferRequest, InferResponse, InferStreamChunk, ModelReadyRequest, ModelReadyResponse,
-    ServerLiveRequest, ServerLiveResponse,
+    InferRequest, InferResponse, InferStreamChunk, ListModelsRequest, ListModelsResponse,
+    LoadModelRequest, LoadModelResponse, ModelInfo, ModelReadyRequest, ModelReadyResponse,
+    ServerLiveRequest, ServerLiveResponse, UnloadModelRequest, UnloadModelResponse,
 };
 use scheduler::SchedulerError;
 use tokio::sync::mpsc;
@@ -80,7 +81,7 @@ impl InferenceGrpcService {
 
         let token_rx = self
             .state
-            .scheduler
+            .registry
             .submit(gen_req, cancel.clone())
             .map_err(map_grpc_error)?;
 
@@ -111,6 +112,63 @@ impl InferenceService for InferenceGrpcService {
         let model_name = request.into_inner().model_name;
         let ready = self.state.registry.is_ready(&model_name);
         Ok(Response::new(ModelReadyResponse { ready }))
+    }
+
+    async fn list_models(
+        &self,
+        _request: Request<ListModelsRequest>,
+    ) -> Result<Response<ListModelsResponse>, Status> {
+        let models = self
+            .state
+            .registry
+            .list_models()
+            .into_iter()
+            .map(|m| ModelInfo {
+                ready: m.is_ready(),
+                model_name: m.model_name,
+            })
+            .collect();
+        Ok(Response::new(ListModelsResponse { models }))
+    }
+
+    async fn load_model(
+        &self,
+        request: Request<LoadModelRequest>,
+    ) -> Result<Response<LoadModelResponse>, Status> {
+        let req = request.into_inner();
+        let model_name = (!req.model_name.trim().is_empty()).then_some(req.model_name);
+        let loaded_name = self
+            .state
+            .registry
+            .load_model(model_name, req.source)
+            .await
+            .map_err(|err| map_grpc_status(&err))?;
+
+        Ok(Response::new(LoadModelResponse {
+            model_name: loaded_name,
+            ready: true,
+        }))
+    }
+
+    async fn unload_model(
+        &self,
+        request: Request<UnloadModelRequest>,
+    ) -> Result<Response<UnloadModelResponse>, Status> {
+        let model_name = request.into_inner().model_name.trim().to_string();
+        if model_name.is_empty() {
+            return Err(Status::invalid_argument("model_name must not be empty"));
+        }
+
+        self.state
+            .registry
+            .unload_model(&model_name)
+            .await
+            .map_err(|err| map_grpc_status(&err))?;
+
+        Ok(Response::new(UnloadModelResponse {
+            model_name,
+            unloaded: true,
+        }))
     }
 
     async fn infer(
@@ -207,42 +265,46 @@ fn map_grpc_status(err: &SchedulerError) -> Status {
         SchedulerError::Engine(EngineError::ModelNotFound(_)) => Status::not_found(err.to_string()),
         SchedulerError::ShuttingDown => Status::unavailable(err.to_string()),
         SchedulerError::Cancelled => Status::cancelled(err.to_string()),
+        SchedulerError::ModelAlreadyLoaded(_) => Status::already_exists(err.to_string()),
+        SchedulerError::ModelLoading(_) => Status::failed_precondition(err.to_string()),
+        SchedulerError::LoaderUnavailable => Status::unimplemented(err.to_string()),
+        SchedulerError::InvalidModelSpec(_) => Status::invalid_argument(err.to_string()),
         SchedulerError::Engine(_) => Status::internal(err.to_string()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
 
     use engine::{FinishReason, GenerationRequest, TokenEvent};
     use futures::StreamExt;
-    use scheduler::{ModelRegistry, SchedulerConfig, SchedulerHandle};
+    use scheduler::{ModelRegistry, SchedulerConfig};
     use tonic::Code;
 
     use super::*;
-    use crate::test_support::DummyBackend;
+    use crate::test_support::{DummyBackend, DummyLoader};
 
-    fn test_service(
-        model_name: &str,
+    fn test_service_with_backend(
+        backend: DummyBackend,
+        default_model: &str,
         max_queue_size: usize,
-    ) -> (
-        InferenceGrpcService,
-        tokio::sync::mpsc::Receiver<scheduler::ScheduledRequest>,
-    ) {
+    ) -> InferenceGrpcService {
         let config = SchedulerConfig {
             max_queue_size,
-            ..Default::default()
+            max_batch_size: 1,
+            max_queue_delay_ms: 0,
+            continuous_batching: false,
         };
-        let (scheduler, rx) = SchedulerHandle::new(&config);
-        let registry = Arc::new(ModelRegistry::new(Arc::new(DummyBackend::new(model_name))));
-        let state = AppState::new(scheduler, registry, model_name);
-        (InferenceGrpcService::new(state), rx)
+        let registry = Arc::new(ModelRegistry::new(config));
+        registry.register(Arc::new(backend)).unwrap();
+        let state = AppState::new(registry, default_model);
+        InferenceGrpcService::new(state)
     }
 
     #[tokio::test]
     async fn server_live_and_model_ready() {
-        let (svc, _rx) = test_service("qwen-test", 4);
+        let svc = test_service_with_backend(DummyBackend::new("qwen-test"), "qwen-test", 4);
 
         let live = svc
             .server_live(Request::new(ServerLiveRequest {}))
@@ -268,37 +330,27 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(!not_ready.ready);
+
+        svc.state.registry.shutdown().await;
     }
 
     #[tokio::test]
     async fn infer_collects_tokens_and_defaults_empty_fields() {
-        let (svc, mut rx) = test_service("qwen-test", 4);
-
-        let worker = tokio::spawn(async move {
-            let scheduled = rx.recv().await.unwrap();
-            assert!(!scheduled.request.request_id.is_empty());
-            assert_eq!(scheduled.request.model_name, "qwen-test");
-            scheduled
-                .token_tx
-                .send(Ok(TokenEvent {
-                    token_id: 1,
-                    text: "Rust".into(),
-                    is_final: false,
-                    finish_reason: None,
-                }))
-                .await
-                .unwrap();
-            scheduled
-                .token_tx
-                .send(Ok(TokenEvent {
-                    token_id: 2,
-                    text: "!".into(),
-                    is_final: true,
-                    finish_reason: Some(FinishReason::Stop),
-                }))
-                .await
-                .unwrap();
-        });
+        let backend = DummyBackend::new("qwen-test").with_events(vec![
+            TokenEvent {
+                token_id: 1,
+                text: "Rust".into(),
+                is_final: false,
+                finish_reason: None,
+            },
+            TokenEvent {
+                token_id: 2,
+                text: "!".into(),
+                is_final: true,
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ]);
+        let svc = test_service_with_backend(backend, "qwen-test", 4);
 
         let resp = svc
             .infer(Request::new(InferRequest {
@@ -319,36 +371,26 @@ mod tests {
         assert_eq!(resp.completion_tokens, 2);
         assert_eq!(resp.finish_reason, "stop");
 
-        worker.await.unwrap();
+        svc.state.registry.shutdown().await;
     }
 
     #[tokio::test]
     async fn stream_infer_yields_chunks() {
-        let (svc, mut rx) = test_service("qwen-test", 4);
-
-        let worker = tokio::spawn(async move {
-            let scheduled = rx.recv().await.unwrap();
-            scheduled
-                .token_tx
-                .send(Ok(TokenEvent {
-                    token_id: 7,
-                    text: "tok1".into(),
-                    is_final: false,
-                    finish_reason: None,
-                }))
-                .await
-                .unwrap();
-            scheduled
-                .token_tx
-                .send(Ok(TokenEvent {
-                    token_id: 8,
-                    text: "tok2".into(),
-                    is_final: true,
-                    finish_reason: Some(FinishReason::Length),
-                }))
-                .await
-                .unwrap();
-        });
+        let backend = DummyBackend::new("qwen-test").with_events(vec![
+            TokenEvent {
+                token_id: 7,
+                text: "tok1".into(),
+                is_final: false,
+                finish_reason: None,
+            },
+            TokenEvent {
+                token_id: 8,
+                text: "tok2".into(),
+                is_final: true,
+                finish_reason: Some(FinishReason::Length),
+            },
+        ]);
+        let svc = test_service_with_backend(backend, "qwen-test", 4);
 
         let mut stream = svc
             .stream_infer(Request::new(InferRequest {
@@ -373,12 +415,31 @@ mod tests {
         assert_eq!(second.finish_reason, "length");
         assert!(stream.next().await.is_none());
 
-        worker.await.unwrap();
+        svc.state.registry.shutdown().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stream_infer_drop_cancels_token() {
-        let (svc, mut rx) = test_service("qwen-test", 4);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let backend = DummyBackend::new("qwen-test")
+            .with_events(vec![
+                TokenEvent {
+                    token_id: 1,
+                    text: "t1".into(),
+                    is_final: false,
+                    finish_reason: None,
+                },
+                TokenEvent {
+                    token_id: 2,
+                    text: "t2".into(),
+                    is_final: true,
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ])
+            .with_barriers(Arc::clone(&entered), Arc::clone(&release));
+        let cancelled = backend.cancelled_flag();
+        let svc = test_service_with_backend(backend, "qwen-test", 4);
 
         let stream = svc
             .stream_infer(Request::new(InferRequest {
@@ -392,19 +453,42 @@ mod tests {
             .unwrap()
             .into_inner();
 
-        let scheduled = rx.recv().await.unwrap();
-        assert!(!scheduled.cancel.is_cancelled());
+        entered.wait();
         drop(stream);
-        assert!(scheduled.cancel.is_cancelled());
+        release.wait();
+
+        svc.state.registry.shutdown().await;
+        assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn infer_returns_resource_exhausted_when_queue_full() {
-        let (svc, _rx) = test_service("qwen-test", 1);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let backend = DummyBackend::new("qwen-test")
+            .with_barriers(Arc::clone(&entered), Arc::clone(&release));
+        let svc = test_service_with_backend(backend, "qwen-test", 1);
 
-        // Fill the single queue slot.
-        svc.state
-            .scheduler
+        // Hold the worker busy on request 1, then fill the 1-slot queue with request 2.
+        let mut rx1 = svc
+            .state
+            .registry
+            .submit(
+                GenerationRequest {
+                    request_id: "inflight".into(),
+                    model_name: "qwen-test".into(),
+                    prompt: "hi".into(),
+                    max_tokens: 4,
+                    temperature: 0.0,
+                },
+                CancellationToken::new(),
+            )
+            .unwrap();
+        entered.wait();
+
+        let mut rx2 = svc
+            .state
+            .registry
             .submit(
                 GenerationRequest {
                     request_id: "occupant".into(),
@@ -428,5 +512,154 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::ResourceExhausted);
+
+        release.wait();
+        while rx1.recv().await.is_some() {}
+        entered.wait();
+        release.wait();
+        while rx2.recv().await.is_some() {}
+        svc.state.registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_load_list_infer_and_unload_rpcs() {
+        let registry = Arc::new(ModelRegistry::with_loader(
+            SchedulerConfig {
+                max_queue_size: 8,
+                max_batch_size: 1,
+                max_queue_delay_ms: 0,
+                continuous_batching: false,
+            },
+            Arc::new(DummyLoader::new()),
+        ));
+        let svc = InferenceGrpcService::new(AppState::new(Arc::clone(&registry), "model-a"));
+
+        // Load two models: one using derived name, one with explicit alias.
+        let load_a = svc
+            .load_model(Request::new(LoadModelRequest {
+                model_name: String::new(),
+                source: "model-a".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(load_a.model_name, "model-a");
+        assert!(load_a.ready);
+
+        let load_b = svc
+            .load_model(Request::new(LoadModelRequest {
+                model_name: "alias-b".into(),
+                source: "org/model-b".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(load_b.model_name, "alias-b");
+        assert!(load_b.ready);
+
+        // Duplicate load -> AlreadyExists; empty source -> InvalidArgument.
+        let dup = svc
+            .load_model(Request::new(LoadModelRequest {
+                model_name: "alias-b".into(),
+                source: "org/model-b".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(dup.code(), Code::AlreadyExists);
+
+        let empty_src = svc
+            .load_model(Request::new(LoadModelRequest {
+                model_name: String::new(),
+                source: String::new(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(empty_src.code(), Code::InvalidArgument);
+
+        // ListModels returns sorted list of both models.
+        let listed = svc
+            .list_models(Request::new(ListModelsRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.models.len(), 2);
+        assert_eq!(listed.models[0].model_name, "alias-b");
+        assert!(listed.models[0].ready);
+        assert_eq!(listed.models[1].model_name, "model-a");
+        assert!(listed.models[1].ready);
+
+        // Route Infer to each model independently.
+        let resp_a = svc
+            .infer(Request::new(InferRequest {
+                request_id: "ga".into(),
+                model_name: "model-a".into(),
+                prompt: "hi".into(),
+                max_tokens: 4,
+                temperature: 0.0,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp_a.text, "model-a:ok");
+
+        let resp_b = svc
+            .infer(Request::new(InferRequest {
+                request_id: "gb".into(),
+                model_name: "alias-b".into(),
+                prompt: "hi".into(),
+                max_tokens: 4,
+                temperature: 0.0,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp_b.text, "alias-b:ok");
+
+        // Unload alias-b -> subsequent infer returns NotFound, empty unload -> InvalidArgument.
+        let unloaded = svc
+            .unload_model(Request::new(UnloadModelRequest {
+                model_name: "alias-b".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(unloaded.model_name, "alias-b");
+        assert!(unloaded.unloaded);
+
+        let after_unload = svc
+            .infer(Request::new(InferRequest {
+                request_id: "gb2".into(),
+                model_name: "alias-b".into(),
+                prompt: "hi".into(),
+                max_tokens: 4,
+                temperature: 0.0,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(after_unload.code(), Code::NotFound);
+
+        let empty_unload = svc
+            .unload_model(Request::new(UnloadModelRequest {
+                model_name: " ".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(empty_unload.code(), Code::InvalidArgument);
+
+        // Unconfigured loader returns Unimplemented.
+        let no_loader_svc = InferenceGrpcService::new(AppState::new(
+            Arc::new(ModelRegistry::new(SchedulerConfig::default())),
+            "default",
+        ));
+        let unimpl = no_loader_svc
+            .load_model(Request::new(LoadModelRequest {
+                model_name: String::new(),
+                source: "org/model".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(unimpl.code(), Code::Unimplemented);
+
+        registry.shutdown().await;
     }
 }

@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Barrier, OnceLock};
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -8,7 +8,7 @@ use http_body_util::BodyExt;
 use metrics_exporter_prometheus::PrometheusHandle;
 use proto::inference::v1::inference_service_server::InferenceService;
 use proto::inference::v1::InferRequest;
-use scheduler::{ModelRegistry, SchedulerConfig, SchedulerHandle, SchedulerWorker};
+use scheduler::{ModelRegistry, SchedulerConfig};
 use server::grpc::InferenceGrpcService;
 use server::{http, metrics as server_metrics, AppState};
 use tokio::sync::Mutex;
@@ -51,6 +51,18 @@ fn counter_value(rendered: &str, metric_name: &str, protocol: &str, outcome: &st
 
 struct FastBackend {
     model_name: String,
+    entered: Option<Arc<Barrier>>,
+    release: Option<Arc<Barrier>>,
+}
+
+impl FastBackend {
+    fn new(model_name: &str) -> Self {
+        Self {
+            model_name: model_name.to_string(),
+            entered: None,
+            release: None,
+        }
+    }
 }
 
 impl InferenceBackend for FastBackend {
@@ -73,6 +85,12 @@ impl InferenceBackend for FastBackend {
         _is_cancelled: &(dyn Fn() -> bool + Sync),
         on_token: &mut dyn FnMut(TokenEvent),
     ) -> Result<FinishReason, EngineError> {
+        if let Some(entered) = &self.entered {
+            entered.wait();
+        }
+        if let Some(release) = &self.release {
+            release.wait();
+        }
         on_token(TokenEvent {
             token_id: 1,
             text: "ok".into(),
@@ -83,21 +101,22 @@ impl InferenceBackend for FastBackend {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_endpoint_renders_http_outcomes_and_backpressure() {
     let _guard = test_lock().lock().await;
     let prom = prometheus_handle();
 
-    let registry = Arc::new(ModelRegistry::new(Arc::new(FastBackend {
-        model_name: "qwen-test".into(),
-    })));
-    let (scheduler, rx) = SchedulerHandle::new(&SchedulerConfig {
+    let registry = Arc::new(ModelRegistry::new(SchedulerConfig {
         max_queue_size: 4,
-        ..Default::default()
-    });
-    let worker = SchedulerWorker::spawn(rx, Arc::clone(&registry));
+        max_batch_size: 1,
+        max_queue_delay_ms: 0,
+        continuous_batching: false,
+    }));
+    registry
+        .register(Arc::new(FastBackend::new("qwen-test")))
+        .unwrap();
 
-    let state = AppState::new(scheduler, Arc::clone(&registry), "qwen-test").with_metrics(prom);
+    let state = AppState::new(Arc::clone(&registry), "qwen-test").with_metrics(prom);
     let app = http::router(state);
 
     let before_resp = app
@@ -188,12 +207,36 @@ async fn metrics_endpoint_renders_http_outcomes_and_backpressure() {
         .unwrap();
     assert_eq!(nf_resp.status(), StatusCode::NOT_FOUND);
 
-    // 4. Queue full (429) on a separate saturated queue
-    let (full_sched, _rx_held) = SchedulerHandle::new(&SchedulerConfig {
+    // 4. Queue full (429) on a separate saturated per-model queue
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let full_registry = Arc::new(ModelRegistry::new(SchedulerConfig {
         max_queue_size: 1,
-        ..Default::default()
-    });
-    full_sched
+        max_batch_size: 1,
+        max_queue_delay_ms: 0,
+        continuous_batching: false,
+    }));
+    full_registry
+        .register(Arc::new(FastBackend {
+            model_name: "qwen-test".into(),
+            entered: Some(Arc::clone(&entered)),
+            release: Some(Arc::clone(&release)),
+        }))
+        .unwrap();
+    let mut rx1 = full_registry
+        .submit(
+            GenerationRequest {
+                request_id: "inflight".into(),
+                model_name: "qwen-test".into(),
+                prompt: "hi".into(),
+                max_tokens: 4,
+                temperature: 0.0,
+            },
+            CancellationToken::new(),
+        )
+        .unwrap();
+    entered.wait();
+    let mut rx2 = full_registry
         .submit(
             GenerationRequest {
                 request_id: "occ".into(),
@@ -205,7 +248,7 @@ async fn metrics_endpoint_renders_http_outcomes_and_backpressure() {
             CancellationToken::new(),
         )
         .unwrap();
-    let full_app = http::router(AppState::new(full_sched, registry, "qwen-test"));
+    let full_app = http::router(AppState::new(Arc::clone(&full_registry), "qwen-test"));
     let full_resp = full_app
         .oneshot(
             Request::builder()
@@ -220,6 +263,13 @@ async fn metrics_endpoint_renders_http_outcomes_and_backpressure() {
         .await
         .unwrap();
     assert_eq!(full_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    release.wait();
+    while rx1.recv().await.is_some() {}
+    entered.wait();
+    release.wait();
+    while rx2.recv().await.is_some() {}
+    full_registry.shutdown().await;
 
     let after_resp = app
         .oneshot(
@@ -257,10 +307,10 @@ async fn metrics_endpoint_renders_http_outcomes_and_backpressure() {
         "expected 1 queue_full HTTP request\n{after}"
     );
 
-    worker.await.unwrap();
+    registry.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grpc_records_ok_and_queue_full_outcomes() {
     let _guard = test_lock().lock().await;
     let prom = prometheus_handle();
@@ -269,16 +319,16 @@ async fn grpc_records_ok_and_queue_full_outcomes() {
     let ok_before = counter_value(&before, "llm_requests_total", "grpc", "ok");
     let full_before = counter_value(&before, "llm_requests_total", "grpc", "queue_full");
 
-    let registry = Arc::new(ModelRegistry::new(Arc::new(FastBackend {
-        model_name: "qwen-test".into(),
-    })));
-    let (scheduler, rx) = SchedulerHandle::new(&SchedulerConfig {
+    let registry = Arc::new(ModelRegistry::new(SchedulerConfig {
         max_queue_size: 4,
-        ..Default::default()
-    });
-    let worker = SchedulerWorker::spawn(rx, Arc::clone(&registry));
-    let svc =
-        InferenceGrpcService::new(AppState::new(scheduler, Arc::clone(&registry), "qwen-test"));
+        max_batch_size: 1,
+        max_queue_delay_ms: 0,
+        continuous_batching: false,
+    }));
+    registry
+        .register(Arc::new(FastBackend::new("qwen-test")))
+        .unwrap();
+    let svc = InferenceGrpcService::new(AppState::new(Arc::clone(&registry), "qwen-test"));
 
     // 1. Unary infer
     svc.infer(tonic::Request::new(InferRequest {
@@ -308,11 +358,35 @@ async fn grpc_records_ok_and_queue_full_outcomes() {
     }
 
     // 3. Queue full
-    let (full_sched, _rx_held) = SchedulerHandle::new(&SchedulerConfig {
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let full_registry = Arc::new(ModelRegistry::new(SchedulerConfig {
         max_queue_size: 1,
-        ..Default::default()
-    });
-    full_sched
+        max_batch_size: 1,
+        max_queue_delay_ms: 0,
+        continuous_batching: false,
+    }));
+    full_registry
+        .register(Arc::new(FastBackend {
+            model_name: "qwen-test".into(),
+            entered: Some(Arc::clone(&entered)),
+            release: Some(Arc::clone(&release)),
+        }))
+        .unwrap();
+    let mut rx1 = full_registry
+        .submit(
+            GenerationRequest {
+                request_id: "inflight".into(),
+                model_name: "qwen-test".into(),
+                prompt: "hi".into(),
+                max_tokens: 4,
+                temperature: 0.0,
+            },
+            CancellationToken::new(),
+        )
+        .unwrap();
+    entered.wait();
+    let mut rx2 = full_registry
         .submit(
             GenerationRequest {
                 request_id: "occ".into(),
@@ -324,7 +398,8 @@ async fn grpc_records_ok_and_queue_full_outcomes() {
             CancellationToken::new(),
         )
         .unwrap();
-    let full_svc = InferenceGrpcService::new(AppState::new(full_sched, registry, "qwen-test"));
+    let full_svc =
+        InferenceGrpcService::new(AppState::new(Arc::clone(&full_registry), "qwen-test"));
     let err = full_svc
         .infer(tonic::Request::new(InferRequest {
             request_id: "g3".into(),
@@ -337,8 +412,15 @@ async fn grpc_records_ok_and_queue_full_outcomes() {
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::ResourceExhausted);
 
+    release.wait();
+    while rx1.recv().await.is_some() {}
+    entered.wait();
+    release.wait();
+    while rx2.recv().await.is_some() {}
+    full_registry.shutdown().await;
+
     drop(svc);
-    worker.await.unwrap();
+    registry.shutdown().await;
 
     let after = prom.render();
     assert_eq!(

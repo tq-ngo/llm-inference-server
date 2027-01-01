@@ -128,7 +128,6 @@ async fn records_tokens_ttft_itl_batch_size_and_queue_depth() {
             },
         ],
     });
-    let registry = Arc::new(ModelRegistry::new(backend));
     let (sched, rx) = SchedulerHandle::new(&SchedulerConfig::default());
 
     // Submit before spawning the worker so we can observe queued depth == 1.
@@ -145,7 +144,7 @@ async fn records_tokens_ttft_itl_batch_size_and_queue_depth() {
         "queue depth should be 1 while waiting in queue\n{queued}"
     );
 
-    let worker = SchedulerWorker::spawn(rx, registry);
+    let worker = SchedulerWorker::spawn(rx, backend);
     while token_rx.recv().await.is_some() {}
 
     drop(sched);
@@ -193,9 +192,8 @@ async fn cancelled_and_unknown_model_requests_do_not_leak_gauges() {
         model_name: "qwen-metrics".into(),
         events: vec![],
     });
-    let registry = Arc::new(ModelRegistry::new(backend));
     let (sched, rx) = SchedulerHandle::new(&SchedulerConfig::default());
-    let worker = SchedulerWorker::spawn(rx, registry);
+    let worker = SchedulerWorker::spawn(rx, backend);
 
     let cancel = CancellationToken::new();
     cancel.cancel();
@@ -337,7 +335,6 @@ async fn continuous_mode_records_metrics_and_returns_gauges_to_zero() {
     let itl_count_before = metric_value(&before, "llm_itl_seconds_count").unwrap_or(0.0);
     let batch_count_before = metric_value(&before, "llm_batch_size_count").unwrap_or(0.0);
 
-    let registry = Arc::new(ModelRegistry::new(Arc::new(ContinuousMetricsBackend)));
     let config = SchedulerConfig {
         max_queue_size: 8,
         max_batch_size: 2,
@@ -355,7 +352,7 @@ async fn continuous_mode_records_metrics_and_returns_gauges_to_zero() {
     let mut rx1 = sched.submit(r1, CancellationToken::new()).unwrap();
     let mut rx2 = sched.submit(r2, CancellationToken::new()).unwrap();
 
-    let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
+    let worker = SchedulerWorker::spawn_with_config(rx, Arc::new(ContinuousMetricsBackend), config);
     while rx1.recv().await.is_some() {}
     while rx2.recv().await.is_some() {}
 
@@ -380,5 +377,46 @@ async fn continuous_mode_records_metrics_and_returns_gauges_to_zero() {
     assert_eq!(
         metric_value(&after, "llm_batch_size_count").unwrap_or(0.0) - batch_count_before,
         3.0
+    );
+}
+
+#[tokio::test]
+async fn tracks_llm_loaded_models_gauge_across_register_unload_and_shutdown() {
+    let _guard = test_lock().lock().await;
+    let handle = prometheus_handle();
+
+    let registry = ModelRegistry::new(SchedulerConfig::default());
+    assert_eq!(
+        metric_value(&handle.render(), "llm_loaded_models"),
+        Some(0.0)
+    );
+
+    registry
+        .register(Arc::new(ScriptedBackend {
+            model_name: "m1".into(),
+            events: vec![],
+        }))
+        .unwrap();
+    registry
+        .register(Arc::new(ScriptedBackend {
+            model_name: "m2".into(),
+            events: vec![],
+        }))
+        .unwrap();
+    assert_eq!(
+        metric_value(&handle.render(), "llm_loaded_models"),
+        Some(2.0)
+    );
+
+    registry.unload_model("m1").await.unwrap();
+    assert_eq!(
+        metric_value(&handle.render(), "llm_loaded_models"),
+        Some(1.0)
+    );
+
+    registry.shutdown().await;
+    assert_eq!(
+        metric_value(&handle.render(), "llm_loaded_models"),
+        Some(0.0)
     );
 }

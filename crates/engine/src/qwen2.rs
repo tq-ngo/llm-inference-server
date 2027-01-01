@@ -222,8 +222,32 @@ impl Qwen2Backend {
 
     /// Download (or load from local cache) a Qwen2.5 model from Hugging Face Hub.
     pub fn from_hf(model_id: &str, device: Device) -> Result<Self, EngineError> {
+        Self::from_hf_with_name(model_id, model_id, device)
+    }
+
+    /// Download (or load from local cache) a Qwen2.5 model from Hugging Face Hub and register
+    /// it under an explicit `model_name` alias.
+    pub fn from_hf_with_name(
+        model_name: impl Into<String>,
+        model_id: &str,
+        device: Device,
+    ) -> Result<Self, EngineError> {
         let files = download_hf_files(model_id)?;
-        Self::from_files(model_id.to_string(), files, device)
+        Self::from_files(model_name.into(), files, device)
+    }
+
+    /// Load a Qwen2.5 model from either a local directory path or a Hugging Face repo ID.
+    pub fn from_source(
+        model_name: impl Into<String>,
+        source: &str,
+        device: Device,
+    ) -> Result<Self, EngineError> {
+        let local_path = Path::new(source);
+        if local_path.is_dir() {
+            Self::from_local_dir(model_name, local_path, device)
+        } else {
+            Self::from_hf_with_name(model_name, source, device)
+        }
     }
 
     fn from_files(

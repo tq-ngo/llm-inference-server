@@ -54,7 +54,11 @@ impl Outcome {
             SchedulerError::Engine(EngineError::ModelNotFound(_)) => Self::NotFound,
             SchedulerError::ShuttingDown => Self::ShuttingDown,
             SchedulerError::Cancelled => Self::Cancelled,
-            SchedulerError::Engine(_) => Self::Error,
+            SchedulerError::ModelAlreadyLoaded(_)
+            | SchedulerError::ModelLoading(_)
+            | SchedulerError::LoaderUnavailable
+            | SchedulerError::InvalidModelSpec(_)
+            | SchedulerError::Engine(_) => Self::Error,
         }
     }
 }

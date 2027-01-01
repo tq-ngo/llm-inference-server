@@ -6,7 +6,7 @@ use engine::{
     ContinuousSession, EngineError, FinishReason, GenerationRequest, InferenceBackend, SequenceId,
     StepOutput, TokenEvent,
 };
-use scheduler::{ModelRegistry, SchedulerConfig, SchedulerError, SchedulerHandle, SchedulerWorker};
+use scheduler::{SchedulerConfig, SchedulerError, SchedulerHandle, SchedulerWorker};
 use tokio_util::sync::CancellationToken;
 
 struct FakeContinuousSession {
@@ -152,7 +152,6 @@ fn make_request(id: &str, model: &str, max_tokens: usize) -> GenerationRequest {
 async fn evicts_finished_request_and_admits_waiting_request_mid_batch() {
     let backend = Arc::new(FakeContinuousBackend::new("qwen-cont"));
     let steps = Arc::clone(&backend.observed_steps);
-    let registry = Arc::new(ModelRegistry::new(backend));
 
     let config = SchedulerConfig {
         max_queue_size: 16,
@@ -184,7 +183,7 @@ async fn evicts_finished_request_and_admits_waiting_request_mid_batch() {
         )
         .unwrap();
 
-    let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
+    let worker = SchedulerWorker::spawn_with_config(rx, backend, config);
 
     let mut short_tokens = Vec::new();
     while let Some(ev) = rx_short.recv().await {
@@ -228,7 +227,6 @@ async fn cancelling_mid_stream_evicts_sequence_from_session_immediately() {
     let mut backend = FakeContinuousBackend::new("qwen-cont");
     backend.step_barrier = Some(Arc::clone(&barrier));
     let removed = Arc::clone(&backend.removed_ids);
-    let registry = Arc::new(ModelRegistry::new(Arc::new(backend)));
 
     let config = SchedulerConfig {
         max_queue_size: 16,
@@ -249,7 +247,7 @@ async fn cancelling_mid_stream_evicts_sequence_from_session_immediately() {
         )
         .unwrap();
 
-    let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
+    let worker = SchedulerWorker::spawn_with_config(rx, Arc::new(backend), config);
 
     // Release step 1 so both requests emit their first token.
     barrier.wait();
@@ -278,7 +276,6 @@ async fn cancelling_mid_stream_evicts_sequence_from_session_immediately() {
 async fn forwards_panic_to_all_active_requests_and_recovers_for_next_request() {
     let backend = Arc::new(FakeContinuousBackend::new("qwen-panic"));
     backend.panic_once.store(true, Ordering::SeqCst);
-    let registry = Arc::new(ModelRegistry::new(backend));
 
     let config = SchedulerConfig {
         max_queue_size: 16,
@@ -301,7 +298,7 @@ async fn forwards_panic_to_all_active_requests_and_recovers_for_next_request() {
         )
         .unwrap();
 
-    let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
+    let worker = SchedulerWorker::spawn_with_config(rx, backend, config);
 
     for rx in [&mut rx1, &mut rx2] {
         let err = rx.recv().await.unwrap().unwrap_err();
@@ -328,7 +325,6 @@ async fn forwards_panic_to_all_active_requests_and_recovers_for_next_request() {
 #[tokio::test]
 async fn graceful_drain_completes_active_and_queued_requests_in_continuous_mode() {
     let backend = Arc::new(FakeContinuousBackend::new("qwen-drain"));
-    let registry = Arc::new(ModelRegistry::new(backend));
 
     let config = SchedulerConfig {
         max_queue_size: 16,
@@ -360,7 +356,7 @@ async fn graceful_drain_completes_active_and_queued_requests_in_continuous_mode(
     // Initiate graceful drain immediately by dropping the only SchedulerHandle.
     drop(handle);
 
-    let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
+    let worker = SchedulerWorker::spawn_with_config(rx, backend, config);
 
     let mut out1 = Vec::new();
     while let Some(ev) = rx1.recv().await {

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use engine::{
     BatchItem, EngineError, FinishReason, GenerationRequest, InferenceBackend, TokenEvent,
 };
-use scheduler::{ModelRegistry, SchedulerConfig, SchedulerError, SchedulerHandle, SchedulerWorker};
+use scheduler::{SchedulerConfig, SchedulerError, SchedulerHandle, SchedulerWorker};
 use tokio_util::sync::CancellationToken;
 
 struct RecordingBatchBackend {
@@ -91,7 +91,6 @@ fn make_request(id: &str, model: &str) -> GenerationRequest {
 async fn batches_queued_requests_up_to_max_batch_size() {
     let backend = Arc::new(RecordingBatchBackend::new("qwen-dyn"));
     let batches = Arc::clone(&backend.observed_batches);
-    let registry = Arc::new(ModelRegistry::new(backend));
 
     let config = SchedulerConfig {
         max_queue_size: 16,
@@ -114,7 +113,7 @@ async fn batches_queued_requests_up_to_max_batch_size() {
         );
     }
 
-    let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
+    let worker = SchedulerWorker::spawn_with_config(rx, backend, config);
 
     for (idx, mut token_rx) in receivers.into_iter().enumerate() {
         let ev = token_rx.recv().await.unwrap().unwrap();
@@ -136,7 +135,6 @@ async fn batches_queued_requests_up_to_max_batch_size() {
 async fn flushes_partial_batch_after_max_queue_delay_ms() {
     let backend = Arc::new(RecordingBatchBackend::new("qwen-dyn"));
     let batches = Arc::clone(&backend.observed_batches);
-    let registry = Arc::new(ModelRegistry::new(backend));
 
     let config = SchedulerConfig {
         max_queue_size: 16,
@@ -145,7 +143,7 @@ async fn flushes_partial_batch_after_max_queue_delay_ms() {
         ..Default::default()
     };
     let (handle, rx) = SchedulerHandle::new(&config);
-    let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
+    let worker = SchedulerWorker::spawn_with_config(rx, backend, config);
 
     let start = Instant::now();
     let mut token_rx = handle
@@ -170,7 +168,6 @@ async fn flushes_partial_batch_after_max_queue_delay_ms() {
 async fn filters_precancelled_and_unknown_model_before_forming_batch() {
     let backend = Arc::new(RecordingBatchBackend::new("qwen-dyn"));
     let batches = Arc::clone(&backend.observed_batches);
-    let registry = Arc::new(ModelRegistry::new(backend));
 
     let config = SchedulerConfig {
         max_queue_size: 16,
@@ -204,7 +201,7 @@ async fn filters_precancelled_and_unknown_model_before_forming_batch() {
         )
         .unwrap();
 
-    let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
+    let worker = SchedulerWorker::spawn_with_config(rx, backend, config);
 
     assert!(rx_cancel.recv().await.is_none());
     let err = rx_missing.recv().await.unwrap().unwrap_err();
@@ -227,7 +224,6 @@ async fn filters_precancelled_and_unknown_model_before_forming_batch() {
 async fn forwards_panic_to_all_requests_in_batch() {
     let mut backend = RecordingBatchBackend::new("qwen-panic");
     backend.panic_on_batch = true;
-    let registry = Arc::new(ModelRegistry::new(Arc::new(backend)));
 
     let config = SchedulerConfig {
         max_queue_size: 16,
@@ -244,7 +240,7 @@ async fn forwards_panic_to_all_requests_in_batch() {
         .submit(make_request("p2", "qwen-panic"), CancellationToken::new())
         .unwrap();
 
-    let worker = SchedulerWorker::spawn_with_config(rx, registry, config);
+    let worker = SchedulerWorker::spawn_with_config(rx, Arc::new(backend), config);
 
     for mut rx in [rx1, rx2] {
         let err = rx.recv().await.unwrap().unwrap_err();

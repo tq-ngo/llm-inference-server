@@ -1,6 +1,8 @@
 mod worker;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use engine::{EngineError, GenerationRequest, InferenceBackend, TokenEvent};
@@ -12,7 +14,7 @@ pub use worker::SchedulerWorker;
 
 #[derive(Debug, Clone)]
 pub struct SchedulerConfig {
-    /// Maximum number of requests allowed to wait in the bounded queue.
+    /// Maximum number of requests allowed to wait in each model's bounded queue.
     pub max_queue_size: usize,
     /// Maximum number of requests processed together in a batch.
     pub max_batch_size: usize,
@@ -45,8 +47,40 @@ pub enum SchedulerError {
     #[error("server is shutting down")]
     ShuttingDown,
 
+    #[error("model is already loaded: {0}")]
+    ModelAlreadyLoaded(String),
+
+    #[error("model is currently loading: {0}")]
+    ModelLoading(String),
+
+    #[error("dynamic model loading is not configured")]
+    LoaderUnavailable,
+
+    #[error("invalid model specification: {0}")]
+    InvalidModelSpec(String),
+
     #[error("engine error: {0}")]
     Engine(#[from] EngineError),
+}
+
+/// Lifecycle state of a model tracked by [`ModelRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelState {
+    Loading,
+    Ready,
+}
+
+/// Snapshot of a model's name and current lifecycle state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelStatus {
+    pub model_name: String,
+    pub state: ModelState,
+}
+
+impl ModelStatus {
+    pub fn is_ready(&self) -> bool {
+        self.state == ModelState::Ready
+    }
 }
 
 /// RAII guard that increments `llm_queue_depth` on creation (before enqueue) and
@@ -66,6 +100,22 @@ impl Drop for QueueDepthGuard {
     }
 }
 
+/// RAII guard keeping `llm_loaded_models` accurate across loads, unloads, shutdowns, and drops.
+struct LoadedModelGuard;
+
+impl LoadedModelGuard {
+    fn new() -> Self {
+        metrics::gauge!("llm_loaded_models").increment(1.0);
+        Self
+    }
+}
+
+impl Drop for LoadedModelGuard {
+    fn drop(&mut self) {
+        metrics::gauge!("llm_loaded_models").decrement(1.0);
+    }
+}
+
 /// Handle returned to HTTP/gRPC handlers for streaming tokens from the scheduler.
 pub struct ScheduledRequest {
     pub request: GenerationRequest,
@@ -75,34 +125,7 @@ pub struct ScheduledRequest {
     pub(crate) queue_guard: QueueDepthGuard,
 }
 
-/// Single-model registry (extensible to multi-model load/unload).
-pub struct ModelRegistry {
-    backend: Arc<dyn InferenceBackend>,
-}
-
-impl ModelRegistry {
-    pub fn new(backend: Arc<dyn InferenceBackend>) -> Self {
-        Self { backend }
-    }
-
-    pub fn model_name(&self) -> &str {
-        self.backend.model_name()
-    }
-
-    pub fn is_ready(&self, model_name: &str) -> bool {
-        self.backend.model_name() == model_name
-    }
-
-    pub fn get(&self, model_name: &str) -> Result<Arc<dyn InferenceBackend>, EngineError> {
-        if self.backend.model_name() == model_name {
-            Ok(Arc::clone(&self.backend))
-        } else {
-            Err(EngineError::ModelNotFound(model_name.to_string()))
-        }
-    }
-}
-
-/// Client-facing handle for submitting requests to the bounded scheduler queue.
+/// Client-facing handle for submitting requests to a single bounded scheduler queue.
 #[derive(Clone)]
 pub struct SchedulerHandle {
     tx: mpsc::Sender<ScheduledRequest>,
@@ -135,6 +158,393 @@ impl SchedulerHandle {
         })?;
 
         Ok(token_rx)
+    }
+}
+
+struct ModelSlot {
+    backend: Arc<dyn InferenceBackend>,
+    scheduler: SchedulerHandle,
+    worker: tokio::task::JoinHandle<()>,
+    _loaded_guard: LoadedModelGuard,
+}
+
+enum ModelEntry {
+    Loading,
+    Ready(ModelSlot),
+}
+
+struct RegistryState {
+    models: HashMap<String, ModelEntry>,
+    shutting_down: bool,
+}
+
+/// Adapter seam for dynamically loading an [`InferenceBackend`] from a source string
+/// (such as a Hugging Face repo ID or a local model directory path).
+///
+/// Implementations are synchronous; [`ModelRegistry::load_model`] executes them on
+/// Tokio's blocking thread pool so weight loading never stalls async request handling.
+pub trait ModelLoader: Send + Sync {
+    fn load(
+        &self,
+        model_name: &str,
+        source: &str,
+    ) -> Result<Arc<dyn InferenceBackend>, EngineError>;
+}
+
+/// Derive a default model name from a source string (local directory basename if `source`
+/// is an existing directory, otherwise `source` itself).
+pub fn derive_model_name(source: &str) -> String {
+    let trimmed = source.trim();
+    let local_path = Path::new(trimmed);
+    if local_path.is_dir() {
+        local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(trimmed)
+            .to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// RAII guard that removes a `ModelEntry::Loading` placeholder if `load_model` fails,
+/// panics, or its future is cancelled before transitioning to `Ready`.
+struct LoadingGuard<'a> {
+    state: &'a RwLock<RegistryState>,
+    model_name: String,
+    armed: bool,
+}
+
+impl<'a> LoadingGuard<'a> {
+    fn new(state: &'a RwLock<RegistryState>, model_name: String) -> Self {
+        Self {
+            state,
+            model_name,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LoadingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut state) = self.state.write() {
+                if matches!(
+                    state.models.get(&self.model_name),
+                    Some(ModelEntry::Loading)
+                ) {
+                    state.models.remove(&self.model_name);
+                }
+            }
+        }
+    }
+}
+
+/// Multi-model registry owning per-model bounded queues, batching/continuous workers,
+/// and dynamic model lifecycle management.
+pub struct ModelRegistry {
+    config: SchedulerConfig,
+    loader: Option<Arc<dyn ModelLoader>>,
+    state: RwLock<RegistryState>,
+}
+
+impl ModelRegistry {
+    /// Create an empty multi-model registry using `config` for every registered model's
+    /// bounded queue and worker loop.
+    pub fn new(config: SchedulerConfig) -> Self {
+        metrics::gauge!("llm_loaded_models").increment(0.0);
+        Self {
+            config,
+            loader: None,
+            state: RwLock::new(RegistryState {
+                models: HashMap::new(),
+                shutting_down: false,
+            }),
+        }
+    }
+
+    /// Create an empty multi-model registry configured with a dynamic [`ModelLoader`].
+    pub fn with_loader(config: SchedulerConfig, loader: Arc<dyn ModelLoader>) -> Self {
+        metrics::gauge!("llm_loaded_models").increment(0.0);
+        Self {
+            config,
+            loader: Some(loader),
+            state: RwLock::new(RegistryState {
+                models: HashMap::new(),
+                shutting_down: false,
+            }),
+        }
+    }
+
+    /// Dynamically load a model from `source` using the configured [`ModelLoader`],
+    /// spawn its dedicated queue/worker, and register it under `model_name` (or a name
+    /// derived from `source` when `model_name` is `None` or empty).
+    pub async fn load_model(
+        &self,
+        model_name: Option<String>,
+        source: String,
+    ) -> Result<String, SchedulerError> {
+        let loader = self
+            .loader
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or(SchedulerError::LoaderUnavailable)?;
+
+        let trimmed_source = source.trim().to_string();
+        if trimmed_source.is_empty() {
+            return Err(SchedulerError::InvalidModelSpec(
+                "model source must not be empty".to_string(),
+            ));
+        }
+
+        let target_name = model_name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| derive_model_name(&trimmed_source));
+
+        if target_name.is_empty() {
+            return Err(SchedulerError::InvalidModelSpec(
+                "model name must not be empty".to_string(),
+            ));
+        }
+
+        {
+            let mut state = self.state.write().expect("model registry lock poisoned");
+            if state.shutting_down {
+                return Err(SchedulerError::ShuttingDown);
+            }
+            match state.models.get(&target_name) {
+                Some(ModelEntry::Ready(_)) => {
+                    return Err(SchedulerError::ModelAlreadyLoaded(target_name));
+                }
+                Some(ModelEntry::Loading) => {
+                    return Err(SchedulerError::ModelLoading(target_name));
+                }
+                None => {
+                    state
+                        .models
+                        .insert(target_name.clone(), ModelEntry::Loading);
+                }
+            }
+        }
+
+        let mut guard = LoadingGuard::new(&self.state, target_name.clone());
+
+        let load_name = target_name.clone();
+        let load_source = trimmed_source;
+        let backend = tokio::task::spawn_blocking(move || loader.load(&load_name, &load_source))
+            .await
+            .map_err(|join_err| {
+                SchedulerError::Engine(EngineError::Inference(format!(
+                    "model loader task panicked: {join_err}"
+                )))
+            })??;
+
+        {
+            let mut state = self.state.write().expect("model registry lock poisoned");
+            if state.shutting_down {
+                return Err(SchedulerError::ShuttingDown);
+            }
+
+            let (scheduler, rx) = SchedulerHandle::new(&self.config);
+            let worker = SchedulerWorker::spawn_for_model(
+                rx,
+                target_name.clone(),
+                Arc::clone(&backend),
+                self.config.clone(),
+            );
+            state.models.insert(
+                target_name.clone(),
+                ModelEntry::Ready(ModelSlot {
+                    backend,
+                    scheduler,
+                    worker,
+                    _loaded_guard: LoadedModelGuard::new(),
+                }),
+            );
+            guard.disarm();
+        }
+
+        Ok(target_name)
+    }
+
+    /// Unload a ready model: immediately stop routing new requests to it, close its
+    /// queue, and await its worker until in-flight and queued requests drain and weights drop.
+    pub async fn unload_model(&self, model_name: &str) -> Result<(), SchedulerError> {
+        let slot = {
+            let mut state = self.state.write().expect("model registry lock poisoned");
+            match state.models.get(model_name) {
+                None => {
+                    return Err(SchedulerError::Engine(EngineError::ModelNotFound(
+                        model_name.to_string(),
+                    )));
+                }
+                Some(ModelEntry::Loading) => {
+                    return Err(SchedulerError::ModelLoading(model_name.to_string()));
+                }
+                Some(ModelEntry::Ready(_)) => match state.models.remove(model_name) {
+                    Some(ModelEntry::Ready(slot)) => slot,
+                    _ => unreachable!("checked Ready above"),
+                },
+            }
+        };
+
+        let ModelSlot {
+            backend,
+            scheduler,
+            worker,
+            _loaded_guard,
+        } = slot;
+
+        // Closing the channel lets the per-model worker drain remaining requests and exit.
+        drop(scheduler);
+        if let Err(err) = worker.await {
+            tracing::error!(model = %model_name, error = %err, "scheduler worker failed during unload");
+        }
+        drop(backend);
+        drop(_loaded_guard);
+        Ok(())
+    }
+
+    /// Register a pre-built backend under `backend.model_name()` and spawn its dedicated worker.
+    pub fn register(&self, backend: Arc<dyn InferenceBackend>) -> Result<(), SchedulerError> {
+        let model_name = backend.model_name().trim().to_string();
+        if model_name.is_empty() {
+            return Err(SchedulerError::InvalidModelSpec(
+                "model name must not be empty".to_string(),
+            ));
+        }
+
+        let mut state = self.state.write().expect("model registry lock poisoned");
+        if state.shutting_down {
+            return Err(SchedulerError::ShuttingDown);
+        }
+        match state.models.get(&model_name) {
+            Some(ModelEntry::Ready(_)) => {
+                return Err(SchedulerError::ModelAlreadyLoaded(model_name));
+            }
+            Some(ModelEntry::Loading) => {
+                return Err(SchedulerError::ModelLoading(model_name));
+            }
+            None => {}
+        }
+
+        let (scheduler, rx) = SchedulerHandle::new(&self.config);
+        let worker = SchedulerWorker::spawn_for_model(
+            rx,
+            model_name.clone(),
+            Arc::clone(&backend),
+            self.config.clone(),
+        );
+        state.models.insert(
+            model_name,
+            ModelEntry::Ready(ModelSlot {
+                backend,
+                scheduler,
+                worker,
+                _loaded_guard: LoadedModelGuard::new(),
+            }),
+        );
+        Ok(())
+    }
+
+    /// Returns `true` if `model_name` is loaded and ready to serve requests.
+    pub fn is_ready(&self, model_name: &str) -> bool {
+        let state = self.state.read().expect("model registry lock poisoned");
+        matches!(state.models.get(model_name), Some(ModelEntry::Ready(_)))
+    }
+
+    /// Returns the backend for a ready model, or [`EngineError::ModelNotFound`].
+    pub fn get(&self, model_name: &str) -> Result<Arc<dyn InferenceBackend>, EngineError> {
+        let state = self.state.read().expect("model registry lock poisoned");
+        match state.models.get(model_name) {
+            Some(ModelEntry::Ready(slot)) => Ok(Arc::clone(&slot.backend)),
+            _ => Err(EngineError::ModelNotFound(model_name.to_string())),
+        }
+    }
+
+    /// Return a deterministically sorted list of all tracked models and their states.
+    pub fn list_models(&self) -> Vec<ModelStatus> {
+        let state = self.state.read().expect("model registry lock poisoned");
+        let mut models: Vec<ModelStatus> = state
+            .models
+            .iter()
+            .map(|(name, entry)| ModelStatus {
+                model_name: name.clone(),
+                state: match entry {
+                    ModelEntry::Loading => ModelState::Loading,
+                    ModelEntry::Ready(_) => ModelState::Ready,
+                },
+            })
+            .collect();
+        models.sort_by(|a, b| a.model_name.cmp(&b.model_name));
+        models
+    }
+
+    /// Route a generation request to its target model's bounded queue without blocking.
+    pub fn submit(
+        &self,
+        request: GenerationRequest,
+        cancel: CancellationToken,
+    ) -> Result<mpsc::Receiver<Result<TokenEvent, SchedulerError>>, SchedulerError> {
+        let state = self.state.read().expect("model registry lock poisoned");
+        if state.shutting_down {
+            return Err(SchedulerError::ShuttingDown);
+        }
+        match state.models.get(&request.model_name) {
+            Some(ModelEntry::Ready(slot)) => slot.scheduler.submit(request, cancel),
+            _ => Err(SchedulerError::Engine(EngineError::ModelNotFound(
+                request.model_name,
+            ))),
+        }
+    }
+
+    /// Stop accepting new requests/loads, close every model queue, and await all workers
+    /// until in-flight and queued requests drain cleanly.
+    pub async fn shutdown(&self) {
+        let slots: Vec<(String, ModelSlot)> = {
+            let mut state = self.state.write().expect("model registry lock poisoned");
+            state.shutting_down = true;
+            let ready_names: Vec<String> = state
+                .models
+                .iter()
+                .filter(|(_, entry)| matches!(entry, ModelEntry::Ready(_)))
+                .map(|(name, _)| name.clone())
+                .collect();
+            let mut drained = Vec::with_capacity(ready_names.len());
+            for name in ready_names {
+                if let Some(ModelEntry::Ready(slot)) = state.models.remove(&name) {
+                    drained.push((name, slot));
+                }
+            }
+            drained
+        };
+
+        // Close all queues first so every model worker drains concurrently.
+        let mut workers = Vec::with_capacity(slots.len());
+        for (name, slot) in slots {
+            let ModelSlot {
+                backend,
+                scheduler,
+                worker,
+                _loaded_guard,
+            } = slot;
+            drop(scheduler);
+            workers.push((name, worker, backend, _loaded_guard));
+        }
+
+        for (name, worker, backend, loaded_guard) in workers {
+            if let Err(err) = worker.await {
+                tracing::error!(model = %name, error = %err, "scheduler worker failed during shutdown");
+            }
+            drop(backend);
+            drop(loaded_guard);
+        }
     }
 }
 
